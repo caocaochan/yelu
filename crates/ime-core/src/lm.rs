@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use crate::memory::AppContext;
-use crate::neural::{Int8NeuralLm, KvCache};
+use crate::neural::{ForwardScratch, Int8NeuralLm, KvCache};
 
 /// Compact INT8 context embedding dimension used by the continuous kNN neural cache.
 pub const CONTEXT_EMBED_DIM: usize = 64;
@@ -99,6 +99,42 @@ impl StaticNgramLm {
         let key = format!("{prev2}\x1f{prev1}");
         let list = self.trigrams.entry(key).or_default();
         upsert_sorted(list, next, log_prob, 16);
+    }
+
+    /// Fast bulk loaders used by `load_binary_dict`: accumulate unsorted, then call
+    /// `finalize_bulk()` once to sort & truncate every bucket in a single pass.
+    pub fn reserve_bulk(&mut self, bigrams: usize, trigrams: usize) {
+        self.bigram_score.reserve(bigrams);
+        self.trigram_score.reserve(trigrams);
+    }
+
+    pub fn insert_bigram_bulk(&mut self, prev1: String, next: String, log_prob: f32) {
+        let p1_clone = prev1.clone();
+        let next_clone = next.clone();
+        self.bigram_score.insert((prev1, next), log_prob);
+        self.bigrams
+            .entry(p1_clone)
+            .or_default()
+            .push((next_clone, log_prob));
+    }
+
+    pub fn insert_trigram_bulk(&mut self, prev2: String, prev1: String, next: String, log_prob: f32) {
+        let key = format!("{prev2}\x1f{prev1}");
+        let next_clone = next.clone();
+        self.trigram_score.insert((prev2, prev1, next), log_prob);
+        self.trigrams
+            .entry(key)
+            .or_default()
+            .push((next_clone, log_prob));
+    }
+
+    pub fn finalize_bulk(&mut self) {
+        for list in self.bigrams.values_mut() {
+            dedup_sort_truncate_pairs(list, 24);
+        }
+        for list in self.trigrams.values_mut() {
+            dedup_sort_truncate_pairs(list, 16);
+        }
     }
 
     pub fn bigram_count(&self) -> usize {
@@ -199,6 +235,8 @@ pub struct HybridLm {
     pub neural_weight: f32,
     /// Small LRU-like cache of `(prev2, prev1) -> hidden` to eliminate redundant forward passes.
     cached_states: RefCell<Vec<CachedHidden>>,
+    /// Reusable KV-cache + forward scratchpad eliminating per-keystroke heap allocations.
+    runtime_scratch: RefCell<Option<(KvCache, ForwardScratch)>>,
 }
 
 #[derive(Debug, Clone)]
@@ -269,19 +307,22 @@ impl HybridLm {
             neural: None,
             neural_weight: 0.72,
             cached_states: RefCell::new(Vec::with_capacity(16)),
+            runtime_scratch: RefCell::new(None),
         }
     }
 
     pub fn load_neural_model(&mut self, path: &Path) -> std::io::Result<()> {
         let model = Int8NeuralLm::load_from_file(path)?;
-        self.neural = Some(model);
-        self.cached_states.borrow_mut().clear();
+        self.set_neural_model(model);
         Ok(())
     }
 
     pub fn set_neural_model(&mut self, model: Int8NeuralLm) {
+        let cache = KvCache::new(&model.config);
+        let scratch = ForwardScratch::new(&model.config);
         self.neural = Some(model);
         self.cached_states.borrow_mut().clear();
+        *self.runtime_scratch.borrow_mut() = Some((cache, scratch));
     }
 
     pub fn has_neural(&self) -> bool {
@@ -301,19 +342,26 @@ impl HybridLm {
                 return Some(c.hidden.clone());
             }
         }
-        let mut cache = KvCache::new(&model.config);
-        let mut h = model.forward_step(model.bos_id, &mut cache);
-        if let Some(tag_id) = domain_tag_id(model, app) {
-            h = model.forward_step(tag_id, &mut cache);
-        }
         let mut ids = Vec::with_capacity(window.len() * 2);
         for tok in window {
             tokenize_into_ids(model, tok, &mut ids);
         }
         let id_start = ids.len().saturating_sub(24);
-        for &id in &ids[id_start..] {
-            h = model.forward_step(id, &mut cache);
-        }
+        let h = {
+            let mut rt_guard = self.runtime_scratch.borrow_mut();
+            let (cache, scratch) = rt_guard.get_or_insert_with(|| {
+                (KvCache::new(&model.config), ForwardScratch::new(&model.config))
+            });
+            cache.clear();
+            let _ = model.forward_step_with_scratch(model.bos_id, cache, scratch);
+            if let Some(tag_id) = domain_tag_id(model, app) {
+                let _ = model.forward_step_with_scratch(tag_id, cache, scratch);
+            }
+            for &id in &ids[id_start..] {
+                let _ = model.forward_step_with_scratch(id, cache, scratch);
+            }
+            scratch.xb.clone()
+        };
         let mut guard = self.cached_states.borrow_mut();
         if guard.len() >= 16 {
             guard.remove(0);
@@ -432,96 +480,168 @@ impl LanguageModel for HybridLm {
             return Vec::new();
         }
 
-        // Prefill `<BOS> + <DOMAIN_TAG> + left_context` ONCE and share the KV-cache across all candidates!
-        let Some((base_cache, base_h)) = self.prefill_context_cache(app, left_context) else {
-            return vec![0.0; candidates.len()];
+        // Tokenize all candidates first and build a compact prefix trie so we can run a
+        // zero-clone DFS over ONE reusable KvCache + ONE ForwardScratch (rolling `cache.pos`
+        // back in O(1) instead of cloning 8-layer KV caches!).
+        let max_ctx_ids = model.config.max_seq_len.saturating_sub(16).min(16);
+        let mut ctx_ids = Vec::with_capacity(20);
+        let start = left_context.len().saturating_sub(12);
+        for tok in &left_context[start..] {
+            tokenize_into_ids(model, tok, &mut ctx_ids);
+        }
+        let ctx_slice = if ctx_ids.len() > max_ctx_ids {
+            &ctx_ids[ctx_ids.len() - max_ctx_ids..]
+        } else {
+            &ctx_ids[..]
         };
 
-        // Full prefix KV-cache sharing: candidates sharing `["我们", "明天"]` or `["我是", "你的"]`
-        // compute each shared prefix step ONCE instead of per-candidate (~4x faster Stage-2 rerank!).
-        let mut prefix_cache: HashMap<Vec<usize>, (KvCache, Vec<f32>)> = HashMap::new();
-        let mut out = Vec::with_capacity(candidates.len());
+        let mut rt_guard = self.runtime_scratch.borrow_mut();
+        let (cache, scratch) = rt_guard.get_or_insert_with(|| {
+            (KvCache::new(&model.config), ForwardScratch::new(&model.config))
+        });
+        cache.clear();
+        let _ = model.forward_step_with_scratch(model.bos_id, cache, scratch);
+        if let Some(tag_id) = domain_tag_id(model, app) {
+            let _ = model.forward_step_with_scratch(tag_id, cache, scratch);
+        }
+        for &id in ctx_slice {
+            let _ = model.forward_step_with_scratch(id, cache, scratch);
+        }
+        // Keep room in KV cache so DFS never triggers a mid-search left-shift.
+        let max_depth = model
+            .config
+            .max_seq_len
+            .saturating_sub(cache.pos + 1)
+            .min(12);
 
-        for &tokens in candidates {
-            if tokens.is_empty() {
-                out.push(0.0);
+        struct TrieNode {
+            /// `(token_id, child_node_idx)`
+            children: Vec<(usize, usize)>,
+            /// Candidate indices that terminate right after reaching this node.
+            ends: Vec<(usize, bool /* is_single_token */)>,
+        }
+
+        let mut nodes: Vec<TrieNode> = Vec::with_capacity(candidates.len() * 4 + 1);
+        nodes.push(TrieNode {
+            children: Vec::new(),
+            ends: Vec::new(),
+        });
+
+        let mut out = vec![0.0f32; candidates.len()];
+        let mut tok_buf = Vec::with_capacity(16);
+
+        for (cand_idx, &tokens) in candidates.iter().enumerate() {
+            if tokens.is_empty() || max_depth == 0 {
                 continue;
             }
-            let mut ids = Vec::with_capacity(tokens.len() * 2);
+            tok_buf.clear();
             for tok in tokens {
-                tokenize_into_ids(model, tok, &mut ids);
+                tokenize_into_ids(model, tok, &mut tok_buf);
             }
-            if ids.is_empty() {
-                out.push(0.0);
+            if tok_buf.is_empty() {
                 continue;
             }
-            if ids.len() == 1 {
-                let id0 = ids[0];
-                let score = if id0 != model.unk_id {
-                    let logit = model.score_candidate_ids(&base_h, &[id0])[0];
-                    (logit * 0.28).clamp(-3.2, 3.2) * self.neural_weight
+            let len = tok_buf.len().min(max_depth);
+            let is_single = len == 1;
+            let mut cur = 0usize;
+            for &id in &tok_buf[..len] {
+                if let Some(&(_, child_idx)) = nodes[cur].children.iter().find(|&&(tid, _)| tid == id) {
+                    cur = child_idx;
                 } else {
-                    // Rare OOV tokens must NOT get a free `0.0` above in-vocab words with negative logits!
-                    -2.2 * self.neural_weight
-                };
-                out.push(score);
-                continue;
-            }
-
-            let mut total = 0.0f32;
-            let mut scored_steps = 0usize;
-            // With AVX2 SIMD (~0.12 ms/step), we can score full 12-token (15-25 char) sentences!
-            let max_toks = ids.len().min(12);
-
-            // Step 0 scored directly against shared `base_h` (0 extra forward passes!).
-            let id0 = ids[0];
-            if id0 != model.unk_id {
-                let logit = model.score_candidate_ids(&base_h, &[id0])[0];
-                total += (logit * 0.26).clamp(-3.2, 3.2);
-                scored_steps += 1;
-            } else {
-                total += -2.0;
-                scored_steps += 1;
-            }
-
-            let mut prefix = Vec::with_capacity(max_toks);
-            prefix.push(id0);
-            let (mut cache, mut h) = if let Some((c, h1)) = prefix_cache.get(&prefix) {
-                (c.clone(), h1.clone())
-            } else {
-                let mut c = base_cache.clone();
-                let h1 = model.forward_step(id0, &mut c);
-                prefix_cache.insert(prefix.clone(), (c.clone(), h1.clone()));
-                (c, h1)
-            };
-
-            for (idx, &id) in ids.iter().enumerate().take(max_toks).skip(1) {
-                if id != model.unk_id {
-                    let logit = model.score_candidate_ids(&h, &[id])[0];
-                    total += (logit * 0.26).clamp(-3.2, 3.2);
-                    scored_steps += 1;
-                } else {
-                    total += -2.0;
-                    scored_steps += 1;
+                    let child_idx = nodes.len();
+                    nodes.push(TrieNode {
+                        children: Vec::new(),
+                        ends: Vec::new(),
+                    });
+                    nodes[cur].children.push((id, child_idx));
+                    cur = child_idx;
                 }
-                if idx + 1 < max_toks {
-                    prefix.push(id);
-                    if let Some((c, hn)) = prefix_cache.get(&prefix) {
-                        cache = c.clone();
-                        h = hn.clone();
+            }
+            nodes[cur].ends.push((cand_idx, is_single));
+        }
+
+        // Depth-first traversal over the prefix trie using in-place `cache.pos` rollback.
+        fn dfs(
+            model: &Int8NeuralLm,
+            nodes: &[TrieNode],
+            node_idx: usize,
+            depth: usize,
+            running_total: f32,
+            neural_weight: f32,
+            cache: &mut KvCache,
+            scratch: &mut ForwardScratch,
+            out: &mut [f32],
+        ) {
+            let children = &nodes[node_idx].children;
+            if children.is_empty() {
+                return;
+            }
+            // Quantize the current hidden state ONCE for all outgoing children of this node!
+            let h_scale = model.quantize_hidden(&scratch.xb, &mut scratch.h_q);
+            // Score every child token BEFORE recursing (recursion will overwrite `scratch.xb`/`h_q`).
+            let mut child_scores: Vec<(usize, usize, f32)> = Vec::with_capacity(children.len());
+            for &(tok_id, child_idx) in children {
+                let raw_logit = if tok_id != model.unk_id {
+                    Some(model.tok_embeddings.dot_row_q8(tok_id, &scratch.h_q, h_scale))
+                } else {
+                    None
+                };
+                // Finalize any candidates ending at this child immediately.
+                for &(cand_idx, is_single) in &nodes[child_idx].ends {
+                    if is_single {
+                        out[cand_idx] = match raw_logit {
+                            Some(l) => (l * 0.28).clamp(-3.2, 3.2) * neural_weight,
+                            None => -2.2 * neural_weight,
+                        };
                     } else {
-                        h = model.forward_step(id, &mut cache);
-                        prefix_cache.insert(prefix.clone(), (cache.clone(), h.clone()));
+                        let step_score = match raw_logit {
+                            Some(l) => (l * 0.26).clamp(-3.2, 3.2),
+                            None => -2.0,
+                        };
+                        let steps = (depth + 1) as f32;
+                        out[cand_idx] = ((running_total + step_score) / steps.sqrt()) * neural_weight;
                     }
                 }
+                if !nodes[child_idx].children.is_empty() {
+                    let step_score = match raw_logit {
+                        Some(l) => (l * 0.26).clamp(-3.2, 3.2),
+                        None => -2.0,
+                    };
+                    child_scores.push((tok_id, child_idx, running_total + step_score));
+                }
             }
 
-            if scored_steps == 0 {
-                out.push(0.0);
-            } else {
-                out.push((total / (scored_steps as f32).sqrt()) * self.neural_weight);
+            // Recurse into children that have further tokens using O(1) `cache.pos` rollback!
+            let saved_pos = cache.pos;
+            for (tok_id, child_idx, next_total) in child_scores {
+                cache.pos = saved_pos;
+                let _ = model.forward_step_with_scratch(tok_id, cache, scratch);
+                dfs(
+                    model,
+                    nodes,
+                    child_idx,
+                    depth + 1,
+                    next_total,
+                    neural_weight,
+                    cache,
+                    scratch,
+                    out,
+                );
             }
+            cache.pos = saved_pos;
         }
+
+        dfs(
+            model,
+            &nodes,
+            0,
+            0,
+            0.0,
+            self.neural_weight,
+            cache,
+            scratch,
+            &mut out,
+        );
         out
     }
 
@@ -614,6 +734,15 @@ fn upsert_sorted(list: &mut Vec<(String, f32)>, word: &str, lp: f32, max_len: us
     }
 }
 
+fn dedup_sort_truncate_pairs(list: &mut Vec<(String, f32)>, max_len: usize) {
+    list.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let mut seen = std::collections::HashSet::with_capacity(list.len().min(max_len * 2));
+    list.retain(|(w, _)| seen.insert(w.clone()));
+    if list.len() > max_len {
+        list.truncate(max_len);
+    }
+}
+
 fn accumulate_hash_features(token: &str, weight: f32, out: &mut [f32; CONTEXT_EMBED_DIM]) {
     let mut project = |bytes: &[u8], w: f32| {
         let mut h: u64 = 0xcbf29ce484222325;
@@ -634,5 +763,60 @@ fn accumulate_hash_features(token: &str, weight: f32, out: &mut [f32; CONTEXT_EM
         let mut buf = [0u8; 4];
         let s = ch.encode_utf8(&mut buf);
         project(s.as_bytes(), weight * 0.45);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::neural::ModelConfig;
+
+    #[test]
+    fn zero_clone_trie_rerank_matches_independent_forward_passes() {
+        let cfg = ModelConfig {
+            vocab_size: 16,
+            d_model: 32,
+            n_layers: 2,
+            n_heads: 4,
+            n_kv_heads: 4,
+            ffn_dim: 64,
+            max_seq_len: 32,
+        };
+        let vocab: Vec<String> = (0..16)
+            .map(|i| match i {
+                0 => "<BOS>".into(),
+                1 => "<UNK>".into(),
+                2 => "我们".into(),
+                3 => "明天".into(),
+                4 => "去".into(),
+                5 => "公司".into(),
+                6 => "吃饭".into(),
+                _ => format!("词{i}"),
+            })
+            .collect();
+        let model = Int8NeuralLm::synthetic_for_bench(cfg, vocab);
+        let mut lm = HybridLm::new(StaticNgramLm::new());
+        lm.set_neural_model(model);
+
+        let ctx = vec!["我们".to_string()];
+        let c1 = vec!["明天".to_string(), "去".to_string(), "公司".to_string()];
+        let c2 = vec!["明天".to_string(), "去".to_string(), "吃饭".to_string()];
+        let c3 = vec!["明天".to_string()];
+        let c4 = vec!["未知词".to_string()];
+        let batch = lm.rerank_batch_for_app(
+            AppContext::General,
+            &ctx,
+            &[c1.as_slice(), c2.as_slice(), c3.as_slice(), c4.as_slice()],
+        );
+        // Running each candidate alone MUST produce the exact same score as the shared-prefix batch!
+        for (idx, c) in [c1, c2, c3, c4].iter().enumerate() {
+            let solo = lm.rerank_batch_for_app(AppContext::General, &ctx, &[c.as_slice()])[0];
+            assert!(
+                (batch[idx] - solo).abs() < 1e-5,
+                "candidate {idx} mismatch: batch={} solo={}",
+                batch[idx],
+                solo
+            );
+        }
     }
 }

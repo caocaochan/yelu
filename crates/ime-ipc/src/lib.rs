@@ -9,6 +9,11 @@ pub const DEFAULT_PIPE_NAME: &str = r"\\.\pipe\CustomZhEnImeV1";
 pub const APP_NAME: &str = "Yelu";
 pub const IME_DISPLAY_NAME: &str = "夜录 (Yelu) 中文输入法";
 
+/// Private window message (`WM_APP + 0x41`) posted by `ime-daemon.exe` to a session's
+/// UIPI-whitelisted `HWND_MESSAGE` callback window in `ime-tsf.dll` when the user clicks
+/// a candidate pill in the popup (bypassing `SendInput` UIPI blocks & `uXXXX` hex collisions).
+pub const WM_YELU_SELECT_CANDIDATE: u32 = 0x8041;
+
 /// Shared COM Class ID for `ime-tsf.dll` (`{7A4C8E12-5B21-4D9A-9F3E-6C1D8E2B4A01}`).
 pub const CLSID_TIP_STR: &str = "{7A4C8E12-5B21-4D9A-9F3E-6C1D8E2B4A01}";
 pub const CLSID_TIP_U128: u128 = 0x7A4C8E12_5B21_4D9A_9F3E_6C1D8E2B4A01;
@@ -36,6 +41,9 @@ pub enum MessageKind {
     CommitText = 7,
     ResetSession = 8,
     ShowMenu = 9,
+    SurroundingText = 10,
+    RegisterCallbackHwnd = 11,
+    SelectCandidate = 12,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,6 +73,18 @@ pub enum ClientRequest {
     ShowMenu {
         x: i32,
         y: i32,
+    },
+    SurroundingText {
+        session_id: u64,
+        text_before_caret: String,
+    },
+    RegisterCallbackHwnd {
+        session_id: u64,
+        hwnd: u64,
+    },
+    SelectCandidate {
+        session_id: u64,
+        index: u8,
     },
 }
 
@@ -159,6 +179,24 @@ impl ClientRequest {
                 payload.extend_from_slice(&x.to_le_bytes());
                 payload.extend_from_slice(&y.to_le_bytes());
             }
+            ClientRequest::SurroundingText {
+                session_id,
+                text_before_caret,
+            } => {
+                payload.push(MessageKind::SurroundingText as u8);
+                payload.extend_from_slice(&session_id.to_le_bytes());
+                write_str(&mut payload, text_before_caret)?;
+            }
+            ClientRequest::RegisterCallbackHwnd { session_id, hwnd } => {
+                payload.push(MessageKind::RegisterCallbackHwnd as u8);
+                payload.extend_from_slice(&session_id.to_le_bytes());
+                payload.extend_from_slice(&hwnd.to_le_bytes());
+            }
+            ClientRequest::SelectCandidate { session_id, index } => {
+                payload.push(MessageKind::SelectCandidate as u8);
+                payload.extend_from_slice(&session_id.to_le_bytes());
+                payload.push(*index);
+            }
         }
 
         let mut frame = Vec::with_capacity(6 + payload.len());
@@ -245,6 +283,35 @@ impl ClientRequest {
                 Ok(ClientRequest::ShowMenu {
                     x: i32::from_le_bytes(pt[0..4].try_into().unwrap()),
                     y: i32::from_le_bytes(pt[4..8].try_into().unwrap()),
+                })
+            }
+            10 => {
+                let mut sid = [0u8; 8];
+                cur.read_exact(&mut sid)?;
+                let text_before_caret = read_str(&mut cur)?;
+                Ok(ClientRequest::SurroundingText {
+                    session_id: u64::from_le_bytes(sid),
+                    text_before_caret,
+                })
+            }
+            11 => {
+                let mut sid = [0u8; 8];
+                let mut hwnd = [0u8; 8];
+                cur.read_exact(&mut sid)?;
+                cur.read_exact(&mut hwnd)?;
+                Ok(ClientRequest::RegisterCallbackHwnd {
+                    session_id: u64::from_le_bytes(sid),
+                    hwnd: u64::from_le_bytes(hwnd),
+                })
+            }
+            12 => {
+                let mut sid = [0u8; 8];
+                let mut idx = [0u8; 1];
+                cur.read_exact(&mut sid)?;
+                cur.read_exact(&mut idx)?;
+                Ok(ClientRequest::SelectCandidate {
+                    session_id: u64::from_le_bytes(sid),
+                    index: idx[0],
                 })
             }
             other => Err(io::Error::new(
@@ -391,6 +458,32 @@ mod tests {
         let mbytes = menu.encode().unwrap();
         let mdec = ClientRequest::decode(&mut io::Cursor::new(mbytes)).unwrap();
         assert_eq!(menu, mdec);
+
+        let sur = ClientRequest::SurroundingText {
+            session_id: 99,
+            text_before_caret: "我们明天去".into(),
+        };
+        let sbytes = sur.encode().unwrap();
+        let sdec = ClientRequest::decode(&mut io::Cursor::new(sbytes)).unwrap();
+        assert_eq!(sur, sdec);
+
+        let reg = ClientRequest::RegisterCallbackHwnd {
+            session_id: 99,
+            hwnd: 0x0012_3456,
+        };
+        assert_eq!(
+            reg,
+            ClientRequest::decode(&mut io::Cursor::new(reg.encode().unwrap())).unwrap()
+        );
+
+        let sel = ClientRequest::SelectCandidate {
+            session_id: 99,
+            index: 2,
+        };
+        assert_eq!(
+            sel,
+            ClientRequest::decode(&mut io::Cursor::new(sel.encode().unwrap())).unwrap()
+        );
     }
 
     #[test]

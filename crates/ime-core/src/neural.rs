@@ -351,6 +351,48 @@ impl KvCache {
     }
 }
 
+/// Reusable working buffers for `Int8NeuralLm::forward_step_with_scratch` so inference
+/// performs ZERO heap allocations per token step.
+#[derive(Debug, Clone)]
+pub struct ForwardScratch {
+    pub x: Vec<f32>,
+    pub xb: Vec<f32>,
+    pub xb_q: Vec<i8>,
+    pub q: Vec<f32>,
+    pub k: Vec<f32>,
+    pub v: Vec<f32>,
+    pub attn_out: Vec<f32>,
+    pub proj_out: Vec<f32>,
+    pub gate: Vec<f32>,
+    pub up: Vec<f32>,
+    pub ffn_q: Vec<i8>,
+    pub scores: Vec<f32>,
+    pub h_q: Vec<i8>,
+}
+
+impl ForwardScratch {
+    pub fn new(cfg: &ModelConfig) -> Self {
+        let d = cfg.d_model;
+        let kv_dim = cfg.n_kv_heads * cfg.head_dim();
+        let ffn_dim = cfg.ffn_dim;
+        Self {
+            x: vec![0.0f32; d],
+            xb: vec![0.0f32; d],
+            xb_q: vec![0i8; d],
+            q: vec![0.0f32; d],
+            k: vec![0.0f32; kv_dim],
+            v: vec![0.0f32; kv_dim],
+            attn_out: vec![0.0f32; d],
+            proj_out: vec![0.0f32; d],
+            gate: vec![0.0f32; ffn_dim],
+            up: vec![0.0f32; ffn_dim],
+            ffn_q: vec![0i8; ffn_dim],
+            scores: vec![0.0f32; cfg.max_seq_len],
+            h_q: vec![0i8; d],
+        }
+    }
+}
+
 /// Complete INT8 Quantized Bilingual Causal Transformer for CPU inference.
 #[derive(Debug, Clone)]
 pub struct Int8NeuralLm {
@@ -368,6 +410,10 @@ pub struct Int8NeuralLm {
     /// Precomputed RoPE cos/sin tables `[max_seq_len, head_dim / 2]`.
     rope_cos: Vec<f32>,
     rope_sin: Vec<f32>,
+
+    /// Precomputed vocabulary indices for fast top-K prediction (avoids per-call UTF-8 scanning).
+    valid_token_ids: Vec<usize>,
+    chinese_token_ids: Vec<usize>,
 }
 
 impl Int8NeuralLm {
@@ -419,8 +465,16 @@ impl Int8NeuralLm {
         final_norm: Vec<f32>,
     ) -> Self {
         let mut token_to_id = HashMap::with_capacity(vocab.len());
+        let mut valid_token_ids = Vec::with_capacity(vocab.len());
+        let mut chinese_token_ids = Vec::with_capacity(vocab.len());
         for (i, tok) in vocab.iter().enumerate() {
             token_to_id.insert(tok.clone(), i);
+            if !tok.is_empty() && !(tok.starts_with('<') && tok.ends_with('>')) {
+                valid_token_ids.push(i);
+                if tok.chars().any(crate::lattice::is_cjk) {
+                    chinese_token_ids.push(i);
+                }
+            }
         }
         let bos_id = token_to_id.get("<BOS>").copied().unwrap_or(0);
         let unk_id = token_to_id.get("<UNK>").copied().unwrap_or(1.min(vocab.len().saturating_sub(1)));
@@ -448,6 +502,8 @@ impl Int8NeuralLm {
             final_norm,
             rope_cos,
             rope_sin,
+            valid_token_ids,
+            chinese_token_ids,
         }
     }
 
@@ -455,9 +511,27 @@ impl Int8NeuralLm {
         self.token_to_id.get(tok).copied()
     }
 
+    /// Quantize a hidden state vector into `out_q` (returns scale for `dot_row_q8`).
+    #[inline]
+    pub fn quantize_hidden(&self, hidden: &[f32], out_q: &mut [i8]) -> f32 {
+        quantize_f32_to_i8(hidden, out_q)
+    }
+
     /// Run a single incremental forward step for `token_id`, updating `cache` and returning
     /// the final RMSNormed hidden vector `h_t` of length `d_model`.
     pub fn forward_step(&self, token_id: usize, cache: &mut KvCache) -> Vec<f32> {
+        let mut scratch = ForwardScratch::new(&self.config);
+        self.forward_step_with_scratch(token_id, cache, &mut scratch)
+            .to_vec()
+    }
+
+    /// Zero-allocation incremental forward step reusing `scratch` buffers.
+    pub fn forward_step_with_scratch<'a>(
+        &self,
+        token_id: usize,
+        cache: &mut KvCache,
+        s: &'a mut ForwardScratch,
+    ) -> &'a [f32] {
         let d = self.config.d_model;
         let head_dim = self.config.head_dim();
         let half_dim = head_dim / 2;
@@ -478,21 +552,12 @@ impl Int8NeuralLm {
             cache.pos = keep;
         }
         let pos = cache.pos;
+        if s.scores.len() <= pos {
+            s.scores.resize(pos + 1, 0.0);
+        }
 
-        let mut x = vec![0.0f32; d];
-        self.tok_embeddings.dequant_row(token_id.min(self.config.vocab_size - 1), &mut x);
-
-        let mut xb = vec![0.0f32; d];
-        let mut xb_q = vec![0i8; d];
-        let mut q = vec![0.0f32; d];
-        let mut k = vec![0.0f32; kv_dim];
-        let mut v = vec![0.0f32; kv_dim];
-        let mut attn_out = vec![0.0f32; d];
-        let mut proj_out = vec![0.0f32; d];
-        let mut gate = vec![0.0f32; ffn_dim];
-        let mut up = vec![0.0f32; ffn_dim];
-        let mut ffn_q = vec![0i8; ffn_dim];
-        let mut scores = vec![0.0f32; pos + 1];
+        self.tok_embeddings
+            .dequant_row(token_id.min(self.config.vocab_size - 1), &mut s.x);
 
         let cos_slice = &self.rope_cos[pos * half_dim..(pos + 1) * half_dim];
         let sin_slice = &self.rope_sin[pos * half_dim..(pos + 1) * half_dim];
@@ -500,25 +565,25 @@ impl Int8NeuralLm {
 
         for (l, layer) in self.layers.iter().enumerate() {
             // 1. Attention RMSNorm + QKV projections
-            rms_norm(&x, &layer.attn_norm, &mut xb);
-            let xb_scale = quantize_f32_to_i8(&xb, &mut xb_q);
-            layer.wq.matvec_q8(&xb_q, xb_scale, &mut q);
-            layer.wk.matvec_q8(&xb_q, xb_scale, &mut k);
-            layer.wv.matvec_q8(&xb_q, xb_scale, &mut v);
+            rms_norm(&s.x, &layer.attn_norm, &mut s.xb);
+            let xb_scale = quantize_f32_to_i8(&s.xb, &mut s.xb_q);
+            layer.wq.matvec_q8(&s.xb_q, xb_scale, &mut s.q);
+            layer.wk.matvec_q8(&s.xb_q, xb_scale, &mut s.k);
+            layer.wv.matvec_q8(&s.xb_q, xb_scale, &mut s.v);
 
             // 2. Apply RoPE to Q and K
-            apply_rope(&mut q, n_heads, head_dim, cos_slice, sin_slice);
-            apply_rope(&mut k, n_kv_heads, head_dim, cos_slice, sin_slice);
+            apply_rope(&mut s.q, n_heads, head_dim, cos_slice, sin_slice);
+            apply_rope(&mut s.k, n_kv_heads, head_dim, cos_slice, sin_slice);
 
             // 3. Append K, V to KV-cache
             let dst_off = pos * kv_dim;
-            cache.keys[l][dst_off..dst_off + kv_dim].copy_from_slice(&k);
-            cache.values[l][dst_off..dst_off + kv_dim].copy_from_slice(&v);
+            cache.keys[l][dst_off..dst_off + kv_dim].copy_from_slice(&s.k);
+            cache.values[l][dst_off..dst_off + kv_dim].copy_from_slice(&s.v);
 
             // 4. Multi-Head Causal Self-Attention
-            attn_out.fill(0.0);
+            s.attn_out.fill(0.0);
             for h in 0..n_heads {
-                let q_head = &q[h * head_dim..(h + 1) * head_dim];
+                let q_head = &s.q[h * head_dim..(h + 1) * head_dim];
                 let kvh = h / kv_group;
                 let mut max_score = f32::NEG_INFINITY;
                 for t in 0..=pos {
@@ -528,21 +593,21 @@ impl Int8NeuralLm {
                     for j in 0..head_dim {
                         dot += q_head[j] * k_head[j];
                     }
-                    let s = dot * inv_sqrt_hd;
-                    scores[t] = s;
-                    if s > max_score {
-                        max_score = s;
+                    let sc = dot * inv_sqrt_hd;
+                    s.scores[t] = sc;
+                    if sc > max_score {
+                        max_score = sc;
                     }
                 }
                 let mut sum_exp = 0.0f32;
-                for s in &mut scores[..=pos] {
-                    *s = (*s - max_score).exp();
-                    sum_exp += *s;
+                for sc in &mut s.scores[..=pos] {
+                    *sc = (*sc - max_score).exp();
+                    sum_exp += *sc;
                 }
                 let inv_sum = 1.0 / sum_exp.max(1e-9);
-                let out_head = &mut attn_out[h * head_dim..(h + 1) * head_dim];
+                let out_head = &mut s.attn_out[h * head_dim..(h + 1) * head_dim];
                 for t in 0..=pos {
-                    let w = scores[t] * inv_sum;
+                    let w = s.scores[t] * inv_sum;
                     let v_off = t * kv_dim + kvh * head_dim;
                     let v_head = &cache.values[l][v_off..v_off + head_dim];
                     for j in 0..head_dim {
@@ -552,32 +617,32 @@ impl Int8NeuralLm {
             }
 
             // 5. Output projection + residual
-            let ao_scale = quantize_f32_to_i8(&attn_out, &mut xb_q);
-            layer.wo.matvec_q8(&xb_q, ao_scale, &mut proj_out);
+            let ao_scale = quantize_f32_to_i8(&s.attn_out, &mut s.xb_q);
+            layer.wo.matvec_q8(&s.xb_q, ao_scale, &mut s.proj_out);
             for i in 0..d {
-                x[i] += proj_out[i];
+                s.x[i] += s.proj_out[i];
             }
 
             // 6. SwiGLU FFN + residual
-            rms_norm(&x, &layer.ffn_norm, &mut xb);
-            let fn_scale = quantize_f32_to_i8(&xb, &mut xb_q);
-            layer.w_gate.matvec_q8(&xb_q, fn_scale, &mut gate);
-            layer.w_up.matvec_q8(&xb_q, fn_scale, &mut up);
+            rms_norm(&s.x, &layer.ffn_norm, &mut s.xb);
+            let fn_scale = quantize_f32_to_i8(&s.xb, &mut s.xb_q);
+            layer.w_gate.matvec_q8(&s.xb_q, fn_scale, &mut s.gate);
+            layer.w_up.matvec_q8(&s.xb_q, fn_scale, &mut s.up);
             for i in 0..ffn_dim {
-                gate[i] = silu(gate[i]) * up[i];
+                s.gate[i] = silu(s.gate[i]) * s.up[i];
             }
-            let fg_scale = quantize_f32_to_i8(&gate, &mut ffn_q);
-            layer.w_down.matvec_q8(&ffn_q, fg_scale, &mut proj_out);
+            let fg_scale = quantize_f32_to_i8(&s.gate, &mut s.ffn_q);
+            layer.w_down.matvec_q8(&s.ffn_q, fg_scale, &mut s.proj_out);
             for i in 0..d {
-                x[i] += proj_out[i];
+                s.x[i] += s.proj_out[i];
             }
         }
 
         cache.pos += 1;
 
         // Final RMSNorm
-        rms_norm(&x, &self.final_norm, &mut xb);
-        xb
+        rms_norm(&s.x, &self.final_norm, &mut s.xb);
+        &s.xb
     }
 
     /// Targeted candidate scoring: computes raw logits ONLY for the supplied `candidate_ids`
@@ -606,15 +671,18 @@ impl Int8NeuralLm {
         let mut h_q = vec![0i8; self.config.d_model];
         let h_scale = quantize_f32_to_i8(hidden, &mut h_q);
 
-        let mut scored: Vec<(usize, f32)> = Vec::with_capacity(self.config.vocab_size);
+        let ids: &[usize] = if chinese_only {
+            &self.chinese_token_ids
+        } else {
+            &self.valid_token_ids
+        };
+        if ids.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+
+        let mut scored: Vec<(usize, f32)> = Vec::with_capacity(ids.len());
         let mut max_l = f32::NEG_INFINITY;
-        for (id, tok) in self.vocab.iter().enumerate() {
-            if tok.is_empty() || (tok.starts_with('<') && tok.ends_with('>')) {
-                continue;
-            }
-            if chinese_only && !tok.chars().any(crate::lattice::is_cjk) {
-                continue;
-            }
+        for &id in ids {
             let l = self.tok_embeddings.dot_row_q8(id, &h_q, h_scale);
             if l > max_l {
                 max_l = l;
@@ -622,9 +690,6 @@ impl Int8NeuralLm {
             scored.push((id, l));
         }
 
-        if scored.is_empty() {
-            return Vec::new();
-        }
         let lse = max_l + scored.iter().map(|&(_, l)| (l - max_l).exp()).sum::<f32>().ln();
 
         let mut top: Vec<(usize, f32)> = Vec::with_capacity(limit + 1);
@@ -834,6 +899,14 @@ mod tests {
 
         let preds = loaded.predict_top_k(&h2, 3);
         assert_eq!(preds.len(), 3);
+
+        // Zero-alloc ForwardScratch path must match forward_step bit-for-bit!
+        let mut cache_s = KvCache::new(&loaded.config);
+        let mut scratch = ForwardScratch::new(&loaded.config);
+        let hs1 = loaded.forward_step_with_scratch(loaded.bos_id, &mut cache_s, &mut scratch).to_vec();
+        let hs2 = loaded.forward_step_with_scratch(2, &mut cache_s, &mut scratch).to_vec();
+        assert_eq!(h1, hs1);
+        assert_eq!(h2, hs2);
     }
 
     #[test]

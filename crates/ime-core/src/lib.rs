@@ -59,6 +59,9 @@ pub enum KeyInput {
     Escape,
     /// Number selection key `1..=9` (relative to the currently displayed page).
     Digit(u8),
+    /// Direct 0-based candidate selection (e.g., mouse click on popup pill); ALWAYS commits
+    /// or locks that candidate on the active page even during `uXXXX` hex input.
+    SelectCandidate(usize),
     /// Next candidate page (`=`, `PageDown`, or `Down`).
     PageNext,
     /// Previous candidate page (`-`, `PageUp`, or `Up`).
@@ -95,6 +98,47 @@ pub struct EngineOutcome {
     pub candidates: Vec<DecodedCandidate>,
 }
 
+/// Isolated per-window / per-TSF-instance session state so out-of-order focus events
+/// between applications never clobber an active composition or leak context across windows.
+#[derive(Debug, Clone)]
+pub struct SessionState {
+    pub app_context: AppContext,
+    pub is_password_field: bool,
+    raw_buffer: String,
+    locked_segments: Vec<(String, String, Vec<String>)>,
+    just_partial_committed: bool,
+    left_context: Vec<String>,
+    candidates: Vec<DecodedCandidate>,
+    page_index: usize,
+    selected_in_page: usize,
+    active_predictions: Vec<ProactivePrediction>,
+    last_commit_top1: Option<(Option<String>, String)>,
+    consecutive_pred_accepts: usize,
+    double_quote_open: bool,
+    single_quote_open: bool,
+}
+
+impl Default for SessionState {
+    fn default() -> Self {
+        Self {
+            app_context: AppContext::General,
+            is_password_field: false,
+            raw_buffer: String::new(),
+            locked_segments: Vec::new(),
+            just_partial_committed: false,
+            left_context: Vec::new(),
+            candidates: Vec::new(),
+            page_index: 0,
+            selected_in_page: 0,
+            active_predictions: Vec::new(),
+            last_commit_top1: None,
+            consecutive_pred_accepts: 0,
+            double_quote_open: false,
+            single_quote_open: false,
+        }
+    }
+}
+
 /// Complete stateful IME engine instance (one daemon owns the shared lexicon/LM/memory
 /// and per-window sessions).
 pub struct ImeEngine {
@@ -118,6 +162,8 @@ pub struct ImeEngine {
     active_predictions: Vec<ProactivePrediction>,
     last_commit_top1: Option<(Option<String>, String)>,
     consecutive_pred_accepts: usize,
+    double_quote_open: bool,
+    single_quote_open: bool,
 }
 
 impl ImeEngine {
@@ -142,6 +188,8 @@ impl ImeEngine {
             active_predictions: Vec::new(),
             last_commit_top1: None,
             consecutive_pred_accepts: 0,
+            double_quote_open: false,
+            single_quote_open: false,
         }
     }
 
@@ -171,6 +219,8 @@ impl ImeEngine {
             active_predictions: Vec::new(),
             last_commit_top1: None,
             consecutive_pred_accepts: 0,
+            double_quote_open: false,
+            single_quote_open: false,
         }
     }
 
@@ -260,6 +310,138 @@ impl ImeEngine {
         self.clear_ephemeral_state();
         self.left_context.clear();
         self.last_commit_top1 = None;
+        self.double_quote_open = false;
+        self.single_quote_open = false;
+    }
+
+    /// Seed `left_context` and paired-quote parity from real text immediately left of the
+    /// host caret (read via TSF `ITfRange` on focus or caret movement) so neural reranking
+    /// and Auto-联想 have live context even when clicking into an existing sentence.
+    pub fn set_surrounding_text(&mut self, text_before_caret: &str) {
+        if self.is_password_field || self.is_composing() {
+            return;
+        }
+        // Only inspect the active line after the most recent newline/carriage return.
+        let line = text_before_caret
+            .rsplit(['\n', '\r'])
+            .next()
+            .unwrap_or("")
+            .trim_end_matches([' ', '\t']);
+        if line.is_empty() {
+            return;
+        }
+
+        // Sync opening/closing paired-quote parity with existing text before caret.
+        let mut dq_open = false;
+        let mut sq_open = false;
+        for ch in line.chars() {
+            match ch {
+                '“' => dq_open = true,
+                '”' => dq_open = false,
+                '‘' => sq_open = true,
+                '’' => sq_open = false,
+                _ => {}
+            }
+        }
+        self.double_quote_open = dq_open;
+        self.single_quote_open = sq_open;
+
+        // Tokenize into context tokens matching neural vocab / word units.
+        let tokens = self.tokenize_surrounding_line(line);
+        if !tokens.is_empty() {
+            let cap = self.config.context_window_tokens;
+            let start = tokens.len().saturating_sub(cap);
+            self.left_context = tokens[start..].to_vec();
+        }
+    }
+
+    fn tokenize_surrounding_line(&self, line: &str) -> Vec<String> {
+        let chars: Vec<char> = line.chars().collect();
+        let n = chars.len();
+        let mut tokens = Vec::new();
+        let mut i = 0;
+
+        while i < n {
+            let c = chars[i];
+            if c.is_whitespace() {
+                i += 1;
+                continue;
+            }
+            if c.is_ascii_alphanumeric() || c == '_' {
+                let start = i;
+                while i < n && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                    i += 1;
+                }
+                tokens.push(chars[start..i].iter().collect());
+                continue;
+            }
+            if is_cjk(c) {
+                // Greedy longest-match against loaded neural vocabulary (4 -> 1 chars)
+                // so context tokens align directly with the Transformer's token IDs!
+                let mut matched = None;
+                if let Some(ref model) = self.lm.neural {
+                    let max_l = (n - i).min(4);
+                    for l in (2..=max_l).rev() {
+                        if chars[i..i + l].iter().all(|&ch| is_cjk(ch)) {
+                            let s: String = chars[i..i + l].iter().collect();
+                            if model.lookup_token(&s).is_some() {
+                                matched = Some((s, l));
+                                break;
+                            }
+                        }
+                    }
+                }
+                if let Some((s, l)) = matched {
+                    tokens.push(s);
+                    i += l;
+                } else {
+                    tokens.push(c.to_string());
+                    i += 1;
+                }
+                continue;
+            }
+            tokens.push(c.to_string());
+            i += 1;
+        }
+        tokens
+    }
+
+    /// Snapshot and reset the active session state (O(1) pointer swaps, zero deep clones).
+    pub fn take_session(&mut self) -> SessionState {
+        SessionState {
+            app_context: std::mem::replace(&mut self.app_context, AppContext::General),
+            is_password_field: std::mem::replace(&mut self.is_password_field, false),
+            raw_buffer: std::mem::take(&mut self.raw_buffer),
+            locked_segments: std::mem::take(&mut self.locked_segments),
+            just_partial_committed: std::mem::replace(&mut self.just_partial_committed, false),
+            left_context: std::mem::take(&mut self.left_context),
+            candidates: std::mem::take(&mut self.candidates),
+            page_index: std::mem::replace(&mut self.page_index, 0),
+            selected_in_page: std::mem::replace(&mut self.selected_in_page, 0),
+            active_predictions: std::mem::take(&mut self.active_predictions),
+            last_commit_top1: std::mem::take(&mut self.last_commit_top1),
+            consecutive_pred_accepts: std::mem::replace(&mut self.consecutive_pred_accepts, 0),
+            double_quote_open: std::mem::replace(&mut self.double_quote_open, false),
+            single_quote_open: std::mem::replace(&mut self.single_quote_open, false),
+        }
+    }
+
+    /// Restore a previously saved `SessionState` into the active engine slot.
+    pub fn restore_session(&mut self, state: SessionState) {
+        self.app_context = state.app_context;
+        self.is_password_field = state.is_password_field;
+        self.raw_buffer = state.raw_buffer;
+        self.locked_segments = state.locked_segments;
+        self.just_partial_committed = state.just_partial_committed;
+        self.left_context = state.left_context;
+        self.candidates = state.candidates;
+        self.page_index = state.page_index;
+        self.selected_in_page = state.selected_in_page;
+        self.active_predictions = state.active_predictions;
+        self.last_commit_top1 = state.last_commit_top1;
+        self.consecutive_pred_accepts = state.consecutive_pred_accepts;
+        self.double_quote_open = state.double_quote_open;
+        self.single_quote_open = state.single_quote_open;
     }
 
     /// Directly decode a raw ASCII string without mutating session state (handy for benchmarks).
@@ -407,6 +589,17 @@ impl ImeEngine {
                 }
                 self.current_outcome(true, None)
             }
+            KeyInput::SelectCandidate(slot) => {
+                let ps = self.config.page_size.max(1);
+                if slot < ps {
+                    let abs = self.page_index * ps + slot;
+                    if abs < self.candidates.len() {
+                        let commit = self.commit_candidate_at(abs);
+                        return self.current_outcome(true, commit);
+                    }
+                }
+                self.current_outcome(true, None)
+            }
             KeyInput::Enter => {
                 // Enter commits any locked Chinese prefix + raw ASCII buffer literally.
                 let prefix = self.locked_prefix_text();
@@ -487,6 +680,15 @@ impl ImeEngine {
                 self.active_predictions.clear();
                 self.passthrough()
             }
+            // Mouse click on prediction pill #slot accepts & chains cleanly!
+            KeyInput::SelectCandidate(slot) => {
+                if slot < self.active_predictions.len() {
+                    let commit = self.accept_prediction_at(slot);
+                    return self.current_outcome(true, commit);
+                }
+                self.active_predictions.clear();
+                self.passthrough()
+            }
             // Typing a letter smoothly transitions into normal conversion while filtering predictions!
             KeyInput::Char(c) if c.is_ascii_alphabetic() => {
                 self.raw_buffer.push(c);
@@ -520,8 +722,8 @@ impl ImeEngine {
             // Punctuation dismisses predictions and applies smart ZH/EN punctuation.
             KeyInput::Char(c) if is_punctuation(c) => {
                 self.active_predictions.clear();
-                let last = self.left_context.last().map(|s| s.as_str()).unwrap_or("");
-                let punct = self.map_smart_punctuation(c, last);
+                let last = self.left_context.last().cloned().unwrap_or_default();
+                let punct = self.map_smart_punctuation(c, &last);
                 self.push_context_token(punct.clone());
                 self.current_outcome(true, Some(punct))
             }
@@ -552,8 +754,8 @@ impl ImeEngine {
                 self.current_outcome(true, None)
             }
             KeyInput::Char(c) if is_punctuation(c) => {
-                let last = self.left_context.last().map(|s| s.as_str()).unwrap_or("");
-                let punct = self.map_smart_punctuation(c, last);
+                let last = self.left_context.last().cloned().unwrap_or_default();
+                let punct = self.map_smart_punctuation(c, &last);
                 if punct.len() == 1 && punct.starts_with(c) {
                     self.push_context_token(punct);
                     self.passthrough()
@@ -798,12 +1000,17 @@ impl ImeEngine {
         }
     }
 
-    fn map_smart_punctuation(&self, c: char, prev_text: &str) -> String {
+    fn map_smart_punctuation(&mut self, c: char, prev_text: &str) -> String {
         if !self.config.smart_punctuation {
             return c.to_string();
         }
-        let prev_is_cjk = prev_text.chars().last().is_some_and(is_cjk);
-        if !prev_is_cjk || self.app_context == AppContext::Code && !prev_is_cjk {
+        let prev_is_zh = prev_text.chars().last().is_some_and(is_cjk_or_zh_punct);
+        // Allow opening/Chinese-specific marks (`"`, `<`, `[`, `\`, `^`, `$`) at the start of an
+        // empty line outside code editors so users can immediately type `“你好”` or `《三体》`!
+        let allow_start_of_line = prev_text.is_empty()
+            && self.app_context != AppContext::Code
+            && matches!(c, '"' | '<' | '[' | '\\' | '^' | '$');
+        if !prev_is_zh && !allow_start_of_line {
             return c.to_string();
         }
         match c {
@@ -815,6 +1022,30 @@ impl ImeEngine {
             ';' => "；".to_string(),
             '(' => "（".to_string(),
             ')' => "）".to_string(),
+            '\\' => "、".to_string(),
+            '<' => "《".to_string(),
+            '>' => "》".to_string(),
+            '[' => "【".to_string(),
+            ']' => "】".to_string(),
+            '^' => "……".to_string(),
+            '_' => "——".to_string(),
+            '$' => "￥".to_string(),
+            '"' => {
+                self.double_quote_open = !self.double_quote_open;
+                if self.double_quote_open {
+                    "“".to_string()
+                } else {
+                    "”".to_string()
+                }
+            }
+            '\'' => {
+                self.single_quote_open = !self.single_quote_open;
+                if self.single_quote_open {
+                    "‘".to_string()
+                } else {
+                    "’".to_string()
+                }
+            }
             _ => c.to_string(),
         }
     }
@@ -918,7 +1149,20 @@ impl ImeEngine {
 }
 
 fn is_punctuation(c: char) -> bool {
-    matches!(c, '.' | ',' | '?' | '!' | ':' | ';' | '(' | ')')
+    matches!(
+        c,
+        '.' | ',' | '?' | '!' | ':' | ';' | '(' | ')' | '\\' | '<' | '>' | '[' | ']' | '"' | '\'' | '^' | '_' | '$'
+    )
+}
+
+/// Returns `true` for CJK ideographs OR full-width Chinese punctuation so chained Chinese
+/// punctuation (e.g., `《三体》，` or `“你好”！`) stays in full-width Chinese mode.
+pub fn is_cjk_or_zh_punct(c: char) -> bool {
+    is_cjk(c)
+        || matches!(
+            c,
+            '。' | '，' | '？' | '！' | '：' | '；' | '（' | '）' | '【' | '】' | '《' | '》' | '、' | '“' | '”' | '‘' | '’' | '…' | '—' | '￥'
+        )
 }
 
 /// Returns true while the user is typing a `uXXXX` / `uXXXXX` Unicode hex lookup
@@ -1511,5 +1755,104 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "chengyu/mixed jianpin misses:\n{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn smart_chinese_punctuation_and_paired_quotes() {
+        let mut engine = ImeEngine::with_builtin_seed(EngineConfig::default());
+        engine.set_app_context(AppContext::Chat, false);
+
+        // Start-of-line opening quote & book title outside Code editors
+        let q1 = engine.handle_key(KeyInput::Char('"'));
+        assert_eq!(q1.commit.as_deref(), Some("“"));
+        type_word(&mut engine, "nihao");
+        let q2 = engine.handle_key(KeyInput::Char('"'));
+        assert_eq!(q2.commit.as_deref(), Some("你好”"));
+
+        // Chained punctuation right after Chinese closing quote (`”` -> `，`)
+        let comma = engine.handle_key(KeyInput::Char(','));
+        assert_eq!(comma.commit.as_deref(), Some("，"));
+
+        // Book quotes, enumeration comma (`\` -> `、`), ellipsis (`^`), em-dash (`_`), yen (`$`), brackets
+        assert_eq!(engine.handle_key(KeyInput::Char('<')).commit.as_deref(), Some("《"));
+        type_word(&mut engine, "women");
+        assert_eq!(engine.handle_key(KeyInput::Char('>')).commit.as_deref(), Some("我们》"));
+        assert_eq!(engine.handle_key(KeyInput::Char('\\')).commit.as_deref(), Some("、"));
+        assert_eq!(engine.handle_key(KeyInput::Char('[')).commit.as_deref(), Some("【"));
+        assert_eq!(engine.handle_key(KeyInput::Char(']')).commit.as_deref(), Some("】"));
+        assert_eq!(engine.handle_key(KeyInput::Char('^')).commit.as_deref(), Some("……"));
+        assert_eq!(engine.handle_key(KeyInput::Char('_')).commit.as_deref(), Some("——"));
+        assert_eq!(engine.handle_key(KeyInput::Char('$')).commit.as_deref(), Some("￥"));
+        assert_eq!(engine.handle_key(KeyInput::Char('\'')).commit.as_deref(), Some("‘"));
+        assert_eq!(engine.handle_key(KeyInput::Char('\'')).commit.as_deref(), Some("’"));
+
+        // Inside Code editors at start of line, `"`, `<`, `[`, `\` MUST pass through as ASCII!
+        engine.reset_context();
+        engine.set_app_context(AppContext::Code, false);
+        for c in ['"', '<', '[', '\\', '.'] {
+            let out = engine.handle_key(KeyInput::Char(c));
+            assert!(!out.consumed, "Code editor start-of-line `{c}` must not be hijacked");
+        }
+    }
+
+    #[test]
+    fn surrounding_text_seeds_left_context_and_quote_parity() {
+        let mut engine = ImeEngine::with_builtin_seed(EngineConfig::default());
+        engine.set_app_context(AppContext::Chat, false);
+        engine.set_surrounding_text("上一行内容\n她说：“今天");
+        assert!(!engine.left_context().is_empty());
+        assert_eq!(engine.left_context().last().map(|s| s.as_str()), Some("天"));
+        // Unclosed `“` in surrounding text -> next `"` closes cleanly with `”`!
+        let closing = engine.handle_key(KeyInput::Char('"'));
+        assert_eq!(closing.commit.as_deref(), Some("”"));
+    }
+
+    #[test]
+    fn personal_memory_persists_knn_cache_and_english_words() {
+        let mut mem = PersonalMemory::default();
+        let mut vec = [0i8; 64];
+        vec[0] = 120;
+        vec[1] = -42;
+        vec[63] = 77;
+        mem.record_commit(
+            Some("myident"),
+            "MyCustomIdent",
+            &["MyCustomIdent".into()],
+            &["使用".into()],
+            AppContext::Code,
+            vec,
+        );
+        let tmp = std::env::temp_dir().join("ime_core_test_memory_v2.ime-mem");
+        mem.save_to_file(&tmp).unwrap();
+        let loaded = PersonalMemory::load_from_file(&tmp).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+
+        assert!(loaded.has_english_word("mycustomident"));
+        let (_, _, knn_count, _) = loaded.stats_summary();
+        assert_eq!(knn_count, 1, "Layer 3 kNN cache entry must survive save/load");
+        let preds = loaded.predict_next(None, Some("使用"), &vec, AppContext::Code, 5);
+        assert!(preds.iter().any(|(w, _)| w == "MyCustomIdent"));
+    }
+
+    #[test]
+    fn direct_select_candidate_commits_during_unicode_hex_input() {
+        let mut engine = ImeEngine::with_builtin_seed(EngineConfig::default());
+        for c in "u4e2d".chars() {
+            engine.handle_key(KeyInput::Char(c));
+        }
+        assert_eq!(engine.raw_buffer(), "u4e2d");
+
+        // Mouse click via `SelectCandidate(0)` MUST commit `中` instead of appending `'1'` to hex!
+        let clicked = engine.handle_key(KeyInput::SelectCandidate(0));
+        assert_eq!(clicked.commit.as_deref(), Some("中"));
+        assert!(!engine.is_composing());
+
+        // Keyboard `Digit(1)` during a 5-char hex prefix still appends `'1'` as expected.
+        for c in "u4e2d".chars() {
+            engine.handle_key(KeyInput::Char(c));
+        }
+        let digit = engine.handle_key(KeyInput::Digit(1));
+        assert!(digit.commit.is_none());
+        assert_eq!(engine.raw_buffer(), "u4e2d1");
     }
 }

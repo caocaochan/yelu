@@ -125,12 +125,14 @@ pub fn load_binary_dict(
     }
 
     let zh_count = read_u32(&mut r)? as usize;
+    zh.reserve_bulk(zh_count);
     for _ in 0..zh_count {
         let py = read_str(&mut r)?;
         let word = read_str(&mut r)?;
         let lp = read_f32(&mut r)?;
-        zh.insert(&py, word, lp);
+        zh.insert_bulk(&py, word, lp);
     }
+    zh.finalize_bulk();
 
     let en_count = read_u32(&mut r)? as usize;
     for _ in 0..en_count {
@@ -140,21 +142,24 @@ pub fn load_binary_dict(
     }
 
     let bg_count = read_u32(&mut r)? as usize;
+    lm.reserve_bulk(bg_count, 0);
     for _ in 0..bg_count {
         let w1 = read_str(&mut r)?;
         let w2 = read_str(&mut r)?;
         let lp = read_f32(&mut r)?;
-        lm.insert_bigram(&w1, &w2, lp);
+        lm.insert_bigram_bulk(w1, w2, lp);
     }
 
     let tg_count = read_u32(&mut r)? as usize;
+    lm.reserve_bulk(0, tg_count);
     for _ in 0..tg_count {
         let w1 = read_str(&mut r)?;
         let w2 = read_str(&mut r)?;
         let w3 = read_str(&mut r)?;
         let lp = read_f32(&mut r)?;
-        lm.insert_trigram(&w1, &w2, &w3, lp);
+        lm.insert_trigram_bulk(w1, w2, w3, lp);
     }
+    lm.finalize_bulk();
 
     Ok(BinaryDictStats {
         zh_entries: zh_count,

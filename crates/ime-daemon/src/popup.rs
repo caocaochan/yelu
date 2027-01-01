@@ -13,7 +13,8 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use ime_ipc::CandidateView;
+use ime_ipc::{CandidateView, WM_YELU_SELECT_CANDIDATE};
+use crate::pipe_server::{flip_active_page, SharedDaemonState};
 use windows::core::{w, Interface, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -133,6 +134,7 @@ pub struct PopupModel {
 
 struct PopupState {
     model: Arc<Mutex<PopupModel>>,
+    shared: Arc<Mutex<SharedDaemonState>>,
     d2d_factory: ID2D1Factory,
     dwrite_factory: IDWriteFactory,
     font_fallback: Option<IDWriteFontFallback>,
@@ -273,7 +275,10 @@ pub struct CandidatePopup {
 }
 
 impl CandidatePopup {
-    pub fn create(model: Arc<Mutex<PopupModel>>) -> windows::core::Result<Self> {
+    pub fn create(
+        model: Arc<Mutex<PopupModel>>,
+        shared: Arc<Mutex<SharedDaemonState>>,
+    ) -> windows::core::Result<Self> {
         let d2d_factory: ID2D1Factory =
             unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? };
         let dwrite_factory: IDWriteFactory =
@@ -288,6 +293,7 @@ impl CandidatePopup {
         let dark_mode = resolve_dark_mode(init_theme);
         let state = Box::new(PopupState {
             model: model.clone(),
+            shared,
             d2d_factory,
             dwrite_factory,
             font_fallback,
@@ -573,14 +579,48 @@ unsafe extern "system" fn popup_wnd_proc(
                     .iter()
                     .position(|&r| point_in_rect(px, py, r))
                 {
-                    // Dispatch `'1'..'5'` to the still-focused host app -> commits clicked candidate cleanly!
-                    if idx < 5 {
-                        send_vk_tap(0x31 + idx as u16);
+                    if idx < 9 {
+                        // Primary path (UIPI-proof & uXXXX hex-safe): notify the active TSF
+                        // session's whitelisted `HWND_MESSAGE` callback window directly so
+                        // `ime-tsf.dll` commits inside the host process (even elevated/admin!).
+                        let notify_hwnd = state
+                            .shared
+                            .lock()
+                            .ok()
+                            .and_then(|st| st.active_notify_hwnd())
+                            .unwrap_or(0);
+                        let dispatched = if notify_hwnd != 0 {
+                            unsafe {
+                                PostMessageW(
+                                    HWND(notify_hwnd as *mut _),
+                                    WM_YELU_SELECT_CANDIDATE,
+                                    WPARAM(idx),
+                                    LPARAM(0),
+                                )
+                                .is_ok()
+                            }
+                        } else {
+                            false
+                        };
+                        if !dispatched && idx < 5 {
+                            // Best-effort fallback if callback HWND wasn't registered yet.
+                            let vk = if idx == 0 { 0x20 } else { 0x31 + idx as u16 };
+                            send_vk_tap(vk);
+                        }
                     }
                 } else if state.prev_page_rect.is_some_and(|r| point_in_rect(px, py, r)) {
-                    send_vk_tap(0x21); // VK_PRIOR (PageUp)
+                    // Direct in-daemon page flip: zero `SendInput`, works in elevated/admin & hex mode!
+                    if flip_active_page(&state.shared, &state.model, false) {
+                        unsafe {
+                            let _ = PostMessageW(hwnd, WM_IME_UPDATE_UI, WPARAM(0), LPARAM(0));
+                        }
+                    }
                 } else if state.next_page_rect.is_some_and(|r| point_in_rect(px, py, r)) {
-                    send_vk_tap(0x22); // VK_NEXT (PageDown)
+                    if flip_active_page(&state.shared, &state.model, true) {
+                        unsafe {
+                            let _ = PostMessageW(hwnd, WM_IME_UPDATE_UI, WPARAM(0), LPARAM(0));
+                        }
+                    }
                 }
             }
             LRESULT(0)
@@ -694,11 +734,22 @@ fn measure_text_w(state: &PopupState, fmt: &IDWriteTextFormat, text: &str, fallb
         .unwrap_or_else(|| (text.chars().count() as f32) * fallback_char_w)
 }
 
+fn prediction_header_text(m: &PopupModel) -> String {
+    if let Some(ref ghost) = m.ghost_preview {
+        if !ghost.is_empty() {
+            return format!("✦ 联想 ▸ {ghost}");
+        }
+    }
+    "✦ 联想 · Tab 接受".to_string()
+}
+
 /// Compute exact logical DIP dimensions using real DirectWrite metrics for both Horizontal and Vertical modes.
 fn measure_popup_dips(state: &PopupState, m: &PopupModel) -> (f32, f32) {
     let row_h = m.font_size.row_height();
+    let pred_hdr;
     let header_text = if m.prediction_mode {
-        "✦ 联想 · Tab 接受"
+        pred_hdr = prediction_header_text(m);
+        pred_hdr.as_str()
     } else {
         m.preedit.as_str()
     };
@@ -894,9 +945,9 @@ fn paint_popup(hwnd: HWND, state: &mut PopupState) {
             None,
         );
 
-        // Header Row: Preedit OR "✦ 联想 · Tab 接受" + right-aligned pager controls (when multi-page)
+        // Header Row: Preedit OR "✦ 联想 ▸ <ghost_preview>" + right-aligned pager controls (when multi-page)
         let header_str = if snap.prediction_mode {
-            "✦ 联想 · Tab 接受".to_string()
+            prediction_header_text(&snap)
         } else {
             snap.preedit.clone()
         };

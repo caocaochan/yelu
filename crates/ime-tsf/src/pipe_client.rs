@@ -34,8 +34,15 @@ impl PipeClient {
         if self.handle.is_none() {
             if !self.connect() {
                 self.try_spawn_daemon();
-                std::thread::sleep(std::time::Duration::from_millis(40));
-                if !self.connect() {
+                let mut connected = false;
+                for _ in 0..8 {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    if self.connect() {
+                        connected = true;
+                        break;
+                    }
+                }
+                if !connected {
                     return None;
                 }
             }

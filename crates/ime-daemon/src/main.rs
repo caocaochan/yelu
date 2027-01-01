@@ -71,26 +71,14 @@ fn main() {
         }
     }
 
+    // Start with the fast built-in seed so the Named Pipe server comes online in < 20 ms
+    // (zero cold-start keystroke drops!). Full 396K dict + 19.6 MB INT8 neural model load
+    // asynchronously on a background thread and swap in seamlessly right after boot.
     let mut engine = ImeEngine::with_builtin_seed(EngineConfig::default());
-    if let Some(dict_path) = find_asset_path("data/ime_full.imedict")
-        .or_else(|| find_asset_path("ime_full.imedict"))
-    {
-        if let Ok(stats) = engine.load_binary_dict(&dict_path) {
-            eprintln!(
-                "[ime-daemon] Loaded dict `{}` ({} ZH, {} EN)",
-                dict_path.display(),
-                stats.zh_entries,
-                stats.en_words
-            );
-        }
-    }
-    if let Some(model_path) = find_asset_path("data/models/ime_8m_int8.imelm")
-        .or_else(|| find_asset_path("ime_8m_int8.imelm"))
-    {
-        if engine.load_neural_model(&model_path).is_ok() {
-            eprintln!("[ime-daemon] Loaded INT8 neural model `{}`", model_path.display());
-        }
-    }
+    let dict_path = find_asset_path("data/ime_full.imedict")
+        .or_else(|| find_asset_path("ime_full.imedict"));
+    let model_path = find_asset_path("data/models/ime_8m_int8.imelm")
+        .or_else(|| find_asset_path("ime_8m_int8.imelm"));
 
     let data_dir = app_data_dir();
     migrate_legacy_data_dir(&data_dir);
@@ -121,12 +109,12 @@ fn main() {
     }
 
     let popup_model = Arc::new(Mutex::new(init_popup_model));
-    let popup = CandidatePopup::create(popup_model.clone())
-        .expect("failed to create Direct2D Acrylic candidate popup");
-
     let shared = Arc::new(Mutex::new(SharedDaemonState {
         engine,
+        active_session_id: None,
+        sessions: HashMap::new(),
         caret_by_session: HashMap::new(),
+        callback_hwnd_by_session: HashMap::new(),
         settings_path,
         memory_path: mem_path.clone(),
         last_settings_mtime,
@@ -136,6 +124,8 @@ fn main() {
         auto_check_updates,
         last_notified_version: last_notified_version.clone(),
     }));
+    let popup = CandidatePopup::create(popup_model.clone(), shared.clone())
+        .expect("failed to create Direct2D Acrylic candidate popup");
 
     let hwnd_raw = popup.hwnd().0 as usize;
     let notify_ui: Arc<dyn Fn() + Send + Sync> = Arc::new(move || unsafe {
@@ -203,6 +193,49 @@ fn main() {
     }
 
     spawn_pipe_server(shared.clone(), popup_model.clone(), notify_ui, show_menu);
+
+    // Load the full binary dictionary + INT8 neural model off the main/pipe thread so
+    // first keystrokes never stall while booting, then swap them into the engine under
+    // a brief lock (< 1 ms).
+    if dict_path.is_some() || model_path.is_some() {
+        let shared_bg = shared.clone();
+        std::thread::Builder::new()
+            .name("yelu-asset-loader".into())
+            .spawn(move || {
+                let t0 = Instant::now();
+                let mut bg = ImeEngine::with_builtin_seed(EngineConfig::default());
+                let loaded_dict = dict_path
+                    .as_ref()
+                    .and_then(|p| bg.load_binary_dict(p).ok().map(|s| (p, s)));
+                let loaded_model = model_path
+                    .as_ref()
+                    .and_then(|p| ime_core::neural::Int8NeuralLm::load_from_file(p).ok().map(|m| (p, m)));
+
+                if let Ok(mut st) = shared_bg.lock() {
+                    if let Some((p, stats)) = loaded_dict {
+                        st.engine.zh_lexicon = bg.zh_lexicon;
+                        st.engine.en_trie = bg.en_trie;
+                        st.engine.lm.ngram = bg.lm.ngram;
+                        eprintln!(
+                            "[ime-daemon] Hot-loaded dict `{}` ({} ZH, {} EN) in {:.0} ms",
+                            p.display(),
+                            stats.zh_entries,
+                            stats.en_words,
+                            t0.elapsed().as_secs_f64() * 1000.0
+                        );
+                    }
+                    if let Some((p, model)) = loaded_model {
+                        st.engine.set_neural_model(model);
+                        eprintln!(
+                            "[ime-daemon] Hot-loaded INT8 neural model `{}` in {:.0} ms",
+                            p.display(),
+                            t0.elapsed().as_secs_f64() * 1000.0
+                        );
+                    }
+                }
+            })
+            .ok();
+    }
 
     if preview_mode {
         // Show a live sample of the Windows 11 Acrylic + Direct2D candidate popup right away!

@@ -13,7 +13,7 @@ use ime_core::lattice::TokenLang;
 use ime_core::memory::PersonalMemory;
 use ime_core::predictor::PredictionSensitivity;
 use ime_core::script::ScriptMode;
-use ime_core::{ImeEngine, KeyInput};
+use ime_core::{EngineOutcome, ImeEngine, KeyInput, SessionState};
 use ime_ipc::{CandidateView, ClientRequest, DaemonResponse, DEFAULT_PIPE_NAME};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL};
@@ -33,7 +33,10 @@ use crate::popup::{PopupFontSize, PopupLayout, PopupModel, PopupTheme};
 
 pub struct SharedDaemonState {
     pub engine: ImeEngine,
+    pub active_session_id: Option<u64>,
+    pub sessions: HashMap<u64, SessionState>,
     pub caret_by_session: HashMap<u64, (i32, i32)>,
+    pub callback_hwnd_by_session: HashMap<u64, u64>,
     pub settings_path: PathBuf,
     pub memory_path: PathBuf,
     pub last_settings_mtime: Option<SystemTime>,
@@ -45,6 +48,35 @@ pub struct SharedDaemonState {
 }
 
 impl SharedDaemonState {
+    /// Switch the active engine session slot to `session_id` (saving the previous session
+    /// in `self.sessions` so concurrent apps never clobber each other's composition/context).
+    pub fn activate_session(&mut self, session_id: u64) {
+        if self.active_session_id == Some(session_id) {
+            return;
+        }
+        if let Some(prev_id) = self.active_session_id {
+            let prev = self.engine.take_session();
+            if self.sessions.len() >= 64 {
+                if let Some(&evict) = self.sessions.keys().next() {
+                    self.sessions.remove(&evict);
+                }
+            }
+            self.sessions.insert(prev_id, prev);
+        }
+        let next = self.sessions.remove(&session_id).unwrap_or_default();
+        self.engine.restore_session(next);
+        self.active_session_id = Some(session_id);
+    }
+
+    /// Return the registered UIPI-safe `HWND_MESSAGE` callback window for the active session.
+    pub fn active_notify_hwnd(&self) -> Option<u64> {
+        let sid = self.active_session_id?;
+        self.callback_hwnd_by_session
+            .get(&sid)
+            .copied()
+            .filter(|&h| h != 0)
+    }
+
     /// Lightweight mtime-based hot-reload (checked at most once every 500 ms -> ~0 ms overhead).
     pub fn maybe_hot_reload(&mut self, popup_model: &Arc<Mutex<PopupModel>>) {
         if self.last_reload_check.elapsed() < Duration::from_millis(500) {
@@ -397,12 +429,53 @@ fn process_request(
             show_menu(x, y);
             DaemonResponse::Pong
         }
+        ClientRequest::SurroundingText {
+            session_id,
+            text_before_caret,
+        } => {
+            if let Ok(mut st) = shared.lock() {
+                if st.active_session_id.is_none() || st.active_session_id == Some(session_id) {
+                    st.activate_session(session_id);
+                    st.engine.set_surrounding_text(&text_before_caret);
+                }
+            }
+            DaemonResponse::Pong
+        }
+        ClientRequest::RegisterCallbackHwnd { session_id, hwnd } => {
+            if let Ok(mut st) = shared.lock() {
+                if hwnd == 0 {
+                    st.callback_hwnd_by_session.remove(&session_id);
+                } else {
+                    st.callback_hwnd_by_session.insert(session_id, hwnd);
+                }
+            }
+            DaemonResponse::Pong
+        }
+        ClientRequest::SelectCandidate { session_id, index } => {
+            let (outcome, caret) = {
+                let mut st = shared.lock().unwrap();
+                st.activate_session(session_id);
+                st.maybe_hot_reload(popup_model);
+                let outcome = st.engine.handle_key(KeyInput::SelectCandidate(index as usize));
+                if outcome.commit.is_some() {
+                    st.maybe_persist_memory();
+                }
+                let caret = st
+                    .caret_by_session
+                    .get(&session_id)
+                    .copied()
+                    .unwrap_or((160, 160));
+                (outcome, caret)
+            };
+            apply_outcome_to_popup_and_respond(outcome, caret, popup_model, notify_ui)
+        }
         ClientRequest::FocusChanged {
-            session_id: _,
+            session_id,
             process_name,
             is_password_field,
         } => {
             if let Ok(mut st) = shared.lock() {
+                st.activate_session(session_id);
                 st.engine.set_process_name(&process_name, is_password_field);
                 st.engine.reset_context();
             }
@@ -421,26 +494,43 @@ fn process_request(
             width: _,
             height: _,
         } => {
-            if let Ok(mut st) = shared.lock() {
+            let is_active = if let Ok(mut st) = shared.lock() {
                 st.caret_by_session.insert(session_id, (x, y));
+                st.active_session_id.is_none() || st.active_session_id == Some(session_id)
+            } else {
+                false
+            };
+            if is_active {
+                if let Ok(mut pm) = popup_model.lock() {
+                    pm.caret_x = x;
+                    pm.caret_y = y;
+                }
+                notify_ui();
             }
-            if let Ok(mut pm) = popup_model.lock() {
-                pm.caret_x = x;
-                pm.caret_y = y;
-            }
-            notify_ui();
             DaemonResponse::Pong
         }
-        ClientRequest::ResetSession { session_id: _ } => {
-            if let Ok(mut st) = shared.lock() {
-                st.engine.reset_context();
+        ClientRequest::ResetSession { session_id } => {
+            let is_active = if let Ok(mut st) = shared.lock() {
+                if st.active_session_id == Some(session_id) {
+                    st.engine.reset_context();
+                    true
+                } else {
+                    // Stale ResetSession from a backgrounded window: clear ONLY that session
+                    // without disrupting the newly focused window's active composition/popup!
+                    st.sessions.remove(&session_id);
+                    false
+                }
+            } else {
+                false
+            };
+            if is_active {
+                if let Ok(mut pm) = popup_model.lock() {
+                    pm.visible = false;
+                    pm.preedit.clear();
+                    pm.candidates.clear();
+                }
+                notify_ui();
             }
-            if let Ok(mut pm) = popup_model.lock() {
-                pm.visible = false;
-                pm.preedit.clear();
-                pm.candidates.clear();
-            }
-            notify_ui();
             DaemonResponse::Pong
         }
         ClientRequest::KeyEvent {
@@ -451,6 +541,7 @@ fn process_request(
         } => {
             let (outcome, caret) = {
                 let mut st = shared.lock().unwrap();
+                st.activate_session(session_id);
                 st.maybe_hot_reload(popup_model);
                 let is_composing = st.engine.is_composing();
                 let Some(key_input) = map_win_key(vk_code, ch, modifiers, is_composing) else {
@@ -471,46 +562,93 @@ fn process_request(
                 (outcome, caret)
             };
 
-            let candidates: Vec<CandidateView> = outcome
-                .candidates
-                .iter()
-                .map(|c| CandidateView {
-                    text: c.text.clone(),
-                    hint: if c.is_prediction {
-                        format!("{:.0}%", c.score * 100.0)
-                    } else {
-                        String::new()
-                    },
-                    is_prediction: c.is_prediction,
-                    is_english: c.lang == TokenLang::English,
-                })
-                .collect();
-
-            {
-                let mut pm = popup_model.lock().unwrap();
-                pm.caret_x = caret.0;
-                pm.caret_y = caret.1;
-                pm.preedit = outcome.preedit.clone();
-                pm.ghost_preview = outcome.ghost_preview.clone();
-                pm.prediction_mode = outcome.prediction_mode;
-                pm.page_index = outcome.page_index;
-                pm.selected_index = outcome.selected_index;
-                pm.total_pages = outcome.total_pages;
-                pm.candidates = candidates.clone();
-                pm.visible = !pm.preedit.is_empty() || !pm.candidates.is_empty();
-            }
-            notify_ui();
-
-            DaemonResponse::Action {
-                consumed: outcome.consumed,
-                commit_text: outcome.commit,
-                preedit: outcome.preedit,
-                ghost_preview: outcome.ghost_preview,
-                prediction_mode: outcome.prediction_mode,
-                candidates,
-            }
+            apply_outcome_to_popup_and_respond(outcome, caret, popup_model, notify_ui)
         }
     }
+}
+
+fn outcome_to_candidate_views(outcome: &EngineOutcome) -> Vec<CandidateView> {
+    outcome
+        .candidates
+        .iter()
+        .map(|c| CandidateView {
+            text: c.text.clone(),
+            hint: if c.is_prediction {
+                format!("{:.0}%", c.score * 100.0)
+            } else {
+                String::new()
+            },
+            is_prediction: c.is_prediction,
+            is_english: c.lang == TokenLang::English,
+        })
+        .collect()
+}
+
+fn apply_outcome_to_popup_and_respond(
+    outcome: EngineOutcome,
+    caret: (i32, i32),
+    popup_model: &Arc<Mutex<PopupModel>>,
+    notify_ui: &Arc<dyn Fn() + Send + Sync>,
+) -> DaemonResponse {
+    let candidates = outcome_to_candidate_views(&outcome);
+    {
+        let mut pm = popup_model.lock().unwrap();
+        pm.caret_x = caret.0;
+        pm.caret_y = caret.1;
+        pm.preedit = outcome.preedit.clone();
+        pm.ghost_preview = outcome.ghost_preview.clone();
+        pm.prediction_mode = outcome.prediction_mode;
+        pm.page_index = outcome.page_index;
+        pm.selected_index = outcome.selected_index;
+        pm.total_pages = outcome.total_pages;
+        pm.candidates = candidates.clone();
+        pm.visible = !pm.preedit.is_empty() || !pm.candidates.is_empty();
+    }
+    notify_ui();
+
+    DaemonResponse::Action {
+        consumed: outcome.consumed,
+        commit_text: outcome.commit,
+        preedit: outcome.preedit,
+        ghost_preview: outcome.ghost_preview,
+        prediction_mode: outcome.prediction_mode,
+        candidates,
+    }
+}
+
+/// Flip the active candidate page directly inside `ime-daemon` when clicking `‹` or `›`
+/// in the popup — zero `SendInput`, 100% immune to UIPI in elevated/admin apps!
+pub fn flip_active_page(
+    shared: &Arc<Mutex<SharedDaemonState>>,
+    popup_model: &Arc<Mutex<PopupModel>>,
+    next: bool,
+) -> bool {
+    let outcome = {
+        let Ok(mut st) = shared.lock() else {
+            return false;
+        };
+        if !st.engine.is_composing() {
+            return false;
+        }
+        let key = if next {
+            KeyInput::PageNext
+        } else {
+            KeyInput::PagePrev
+        };
+        st.engine.handle_key(key)
+    };
+    let candidates = outcome_to_candidate_views(&outcome);
+    if let Ok(mut pm) = popup_model.lock() {
+        pm.preedit = outcome.preedit;
+        pm.ghost_preview = outcome.ghost_preview;
+        pm.prediction_mode = outcome.prediction_mode;
+        pm.page_index = outcome.page_index;
+        pm.selected_index = outcome.selected_index;
+        pm.total_pages = outcome.total_pages;
+        pm.candidates = candidates;
+        pm.visible = !pm.preedit.is_empty() || !pm.candidates.is_empty();
+    }
+    true
 }
 
 fn map_win_key(vk: u16, ch: Option<char>, modifiers: u8, is_composing: bool) -> Option<KeyInput> {
@@ -624,5 +762,209 @@ mod tests {
         assert_eq!(pm2.font_size, PopupFontSize::Large);
         assert!(!auto_chk);
         assert_eq!(notified.as_deref(), Some("0.7.0"));
+    }
+
+    #[test]
+    fn stale_reset_session_does_not_clobber_active_window() {
+        let shared = Arc::new(Mutex::new(SharedDaemonState {
+            engine: ImeEngine::with_builtin_seed(EngineConfig::default()),
+            active_session_id: None,
+            sessions: HashMap::new(),
+            caret_by_session: HashMap::new(),
+            callback_hwnd_by_session: HashMap::new(),
+            settings_path: PathBuf::from("nonexistent_settings.json"),
+            memory_path: PathBuf::from("nonexistent_memory.ime-mem"),
+            last_settings_mtime: None,
+            last_memory_mtime: None,
+            last_reload_check: Instant::now(),
+            commits_since_save: 0,
+            auto_check_updates: true,
+            last_notified_version: None,
+        }));
+        let popup = Arc::new(Mutex::new(PopupModel::default()));
+        let noop_ui: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let noop_menu: Arc<dyn Fn(i32, i32) + Send + Sync> = Arc::new(|_, _| {});
+
+        // App A focuses and starts composing `wo`
+        let _ = process_request(
+            ClientRequest::FocusChanged {
+                session_id: 101,
+                process_name: "notepad.exe".into(),
+                is_password_field: false,
+            },
+            &shared,
+            &popup,
+            &noop_ui,
+            &noop_menu,
+        );
+        for (vk, ch) in [(0x57, 'w'), (0x4F, 'o')] {
+            let _ = process_request(
+                ClientRequest::KeyEvent {
+                    session_id: 101,
+                    vk_code: vk,
+                    ch: Some(ch),
+                    modifiers: 0,
+                },
+                &shared,
+                &popup,
+                &noop_ui,
+                &noop_menu,
+            );
+        }
+
+        // App B focuses and starts composing `ni`
+        let _ = process_request(
+            ClientRequest::FocusChanged {
+                session_id: 202,
+                process_name: "Code.exe".into(),
+                is_password_field: false,
+            },
+            &shared,
+            &popup,
+            &noop_ui,
+            &noop_menu,
+        );
+        for (vk, ch) in [(0x4E, 'n'), (0x49, 'i')] {
+            let _ = process_request(
+                ClientRequest::KeyEvent {
+                    session_id: 202,
+                    vk_code: vk,
+                    ch: Some(ch),
+                    modifiers: 0,
+                },
+                &shared,
+                &popup,
+                &noop_ui,
+                &noop_menu,
+            );
+        }
+        assert!(popup.lock().unwrap().visible);
+        assert_eq!(shared.lock().unwrap().engine.raw_buffer(), "ni");
+
+        // Delayed OnKillThreadFocus from App A arrives AFTER App B is already typing!
+        let _ = process_request(
+            ClientRequest::ResetSession { session_id: 101 },
+            &shared,
+            &popup,
+            &noop_ui,
+            &noop_menu,
+        );
+
+        // App B's composition and popup MUST remain completely intact!
+        assert!(popup.lock().unwrap().visible);
+        assert_eq!(shared.lock().unwrap().engine.raw_buffer(), "ni");
+        assert!(!shared.lock().unwrap().sessions.contains_key(&101));
+    }
+
+    #[test]
+    fn direct_select_candidate_and_page_flip_work_without_sendinput() {
+        let shared = Arc::new(Mutex::new(SharedDaemonState {
+            engine: ImeEngine::with_builtin_seed(EngineConfig::default()),
+            active_session_id: None,
+            sessions: HashMap::new(),
+            caret_by_session: HashMap::new(),
+            callback_hwnd_by_session: HashMap::new(),
+            settings_path: PathBuf::from("nonexistent_settings.json"),
+            memory_path: PathBuf::from("nonexistent_memory.ime-mem"),
+            last_settings_mtime: None,
+            last_memory_mtime: None,
+            last_reload_check: Instant::now(),
+            commits_since_save: 0,
+            auto_check_updates: true,
+            last_notified_version: None,
+        }));
+        let popup = Arc::new(Mutex::new(PopupModel::default()));
+        let noop_ui: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let noop_menu: Arc<dyn Fn(i32, i32) + Send + Sync> = Arc::new(|_, _| {});
+
+        let sid = 777u64;
+        let _ = process_request(
+            ClientRequest::FocusChanged {
+                session_id: sid,
+                process_name: "WindowsTerminal.exe".into(),
+                is_password_field: false,
+            },
+            &shared,
+            &popup,
+            &noop_ui,
+            &noop_menu,
+        );
+        let _ = process_request(
+            ClientRequest::RegisterCallbackHwnd {
+                session_id: sid,
+                hwnd: 0x123456,
+            },
+            &shared,
+            &popup,
+            &noop_ui,
+            &noop_menu,
+        );
+        assert_eq!(shared.lock().unwrap().active_notify_hwnd(), Some(0x123456));
+
+        // Type `shi` and test direct in-daemon page flip (no SendInput!)
+        for (vk, ch) in [(0x53, 's'), (0x48, 'h'), (0x49, 'i')] {
+            let _ = process_request(
+                ClientRequest::KeyEvent {
+                    session_id: sid,
+                    vk_code: vk,
+                    ch: Some(ch),
+                    modifiers: 0,
+                },
+                &shared,
+                &popup,
+                &noop_ui,
+                &noop_menu,
+            );
+        }
+        if popup.lock().unwrap().total_pages > 1 {
+            assert!(flip_active_page(&shared, &popup, true));
+            assert_eq!(popup.lock().unwrap().page_index, 1);
+            assert!(flip_active_page(&shared, &popup, false));
+            assert_eq!(popup.lock().unwrap().page_index, 0);
+        }
+
+        // Reset, type 5-char Unicode hex `u4e2d`, and click candidate #0 via SelectCandidate!
+        let _ = process_request(
+            ClientRequest::ResetSession { session_id: sid },
+            &shared,
+            &popup,
+            &noop_ui,
+            &noop_menu,
+        );
+        for (vk, ch) in [(0x55, 'u'), (0x34, '4'), (0x45, 'e'), (0x32, '2'), (0x44, 'd')] {
+            let _ = process_request(
+                ClientRequest::KeyEvent {
+                    session_id: sid,
+                    vk_code: vk,
+                    ch: Some(ch),
+                    modifiers: 0,
+                },
+                &shared,
+                &popup,
+                &noop_ui,
+                &noop_menu,
+            );
+        }
+        let resp = process_request(
+            ClientRequest::SelectCandidate {
+                session_id: sid,
+                index: 0,
+            },
+            &shared,
+            &popup,
+            &noop_ui,
+            &noop_menu,
+        );
+        match resp {
+            DaemonResponse::Action {
+                consumed,
+                commit_text,
+                ..
+            } => {
+                assert!(consumed);
+                assert_eq!(commit_text.as_deref(), Some("中"));
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
     }
 }

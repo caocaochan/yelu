@@ -456,6 +456,29 @@ fn e2e_daemon_and_tsf_com() {
                 key_sink.OnTestKeyDown(None, WPARAM(0x57), LPARAM(0)).unwrap().as_bool(),
                 "OnTestKeyDown('W') after toggling back to Chinese MUST be TRUE"
             );
+
+            // Solo Shift tap (Shift down -> Shift up with no other key) toggles Chinese <-> English!
+            assert!(!key_sink.OnTestKeyDown(None, WPARAM(0x10), LPARAM(0)).unwrap().as_bool());
+            assert!(!key_sink.OnTestKeyUp(None, WPARAM(0x10), LPARAM(0)).unwrap().as_bool());
+            assert!(
+                !key_sink.OnTestKeyDown(None, WPARAM(0x57), LPARAM(0)).unwrap().as_bool(),
+                "After solo Shift tap -> English mode, 'W' MUST pass through!"
+            );
+            // Second solo Shift tap toggles back to Chinese!
+            assert!(!key_sink.OnTestKeyDown(None, WPARAM(0x10), LPARAM(0)).unwrap().as_bool());
+            assert!(!key_sink.OnTestKeyUp(None, WPARAM(0x10), LPARAM(0)).unwrap().as_bool());
+            assert!(
+                key_sink.OnTestKeyDown(None, WPARAM(0x57), LPARAM(0)).unwrap().as_bool(),
+                "After second solo Shift tap -> Chinese mode, 'W' MUST be eaten again!"
+            );
+            // Shift+W (intervening key) MUST NOT toggle mode!
+            assert!(!key_sink.OnTestKeyDown(None, WPARAM(0x10), LPARAM(0)).unwrap().as_bool());
+            assert!(key_sink.OnTestKeyDown(None, WPARAM(0x57), LPARAM(0)).unwrap().as_bool());
+            assert!(!key_sink.OnTestKeyUp(None, WPARAM(0x10), LPARAM(0)).unwrap().as_bool());
+            assert!(
+                key_sink.OnTestKeyDown(None, WPARAM(0x57), LPARAM(0)).unwrap().as_bool(),
+                "Shift+W combo MUST NOT toggle English mode!"
+            );
             let conv_zh = cm
                 .GetCompartment(&GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION)
                 .unwrap()

@@ -493,40 +493,77 @@ impl PersonalMemory {
     }
 
     /// Save personal memory cleanly to a human-readable UTF-8 file (crash-safe atomic write via temp).
+    /// Persists Layer 1 (overrides, N-grams, app prefs, learned English words), Layer 2 (demotions,
+    /// ban list), AND Layer 3 (Continuous kNN Neural Cache ring buffer).
     pub fn save_to_file(&self, path: &Path) -> io::Result<()> {
         let mut out = String::new();
-        out.push_str(&format!("VERSION\t1\t{}\n", self.tick));
+        out.push_str(&format!("VERSION\t2\t{}\n", self.tick));
         for (py, words) in &self.pinyin_overrides {
+            let py_s = sanitize_tsv(py);
             for (w, stat) in words {
-                out.push_str(&format!("PY\t{py}\t{w}\t{:.4}\t{}\n", stat.count, stat.last_tick));
+                out.push_str(&format!(
+                    "PY\t{py_s}\t{}\t{:.4}\t{}\n",
+                    sanitize_tsv(w),
+                    stat.count,
+                    stat.last_tick
+                ));
             }
         }
+        for (low, word) in &self.english_words {
+            out.push_str(&format!("EN\t{}\t{}\n", sanitize_tsv(low), sanitize_tsv(word)));
+        }
         for (w, stat) in &self.unigrams {
-            out.push_str(&format!("U\t{w}\t{:.4}\t{}\n", stat.count, stat.last_tick));
+            out.push_str(&format!("U\t{}\t{:.4}\t{}\n", sanitize_tsv(w), stat.count, stat.last_tick));
         }
         for (p1, nexts) in &self.bigrams {
+            let p1_s = sanitize_tsv(p1);
             for (w, stat) in nexts {
-                out.push_str(&format!("B\t{p1}\t{w}\t{:.4}\t{}\n", stat.count, stat.last_tick));
+                out.push_str(&format!(
+                    "B\t{p1_s}\t{}\t{:.4}\t{}\n",
+                    sanitize_tsv(w),
+                    stat.count,
+                    stat.last_tick
+                ));
             }
         }
         for (k, nexts) in &self.trigrams {
+            let k_s = sanitize_tsv(k);
             for (w, stat) in nexts {
-                out.push_str(&format!("T\t{k}\t{w}\t{:.4}\t{}\n", stat.count, stat.last_tick));
+                out.push_str(&format!(
+                    "T\t{k_s}\t{}\t{:.4}\t{}\n",
+                    sanitize_tsv(w),
+                    stat.count,
+                    stat.last_tick
+                ));
             }
         }
         for ((app, w), stat) in &self.app_prefs {
             out.push_str(&format!(
-                "A\t{}\t{w}\t{:.4}\t{}\n",
+                "A\t{}\t{}\t{:.4}\t{}\n",
                 app.as_str(),
+                sanitize_tsv(w),
                 stat.count,
                 stat.last_tick
             ));
         }
         for ((ctx, w), pen) in &self.demotions {
-            out.push_str(&format!("D\t{ctx}\t{w}\t{pen:.4}\n"));
+            out.push_str(&format!(
+                "D\t{}\t{}\t{pen:.4}\n",
+                sanitize_tsv(ctx),
+                sanitize_tsv(w)
+            ));
         }
         for w in &self.banned {
-            out.push_str(&format!("BAN\t{w}\n"));
+            out.push_str(&format!("BAN\t{}\n", sanitize_tsv(w)));
+        }
+        for entry in &self.knn_ring {
+            out.push_str(&format!(
+                "KNN\t{}\t{}\t{}\t{}\n",
+                entry.app.as_str(),
+                entry.tick,
+                sanitize_tsv(&entry.token),
+                encode_i8_vec_hex(&entry.vec)
+            ));
         }
 
         let tmp = path.with_extension("ime-mem.tmp");
@@ -541,7 +578,7 @@ impl PersonalMemory {
         for line in content.lines() {
             let parts: Vec<&str> = line.split('\t').collect();
             match parts.as_slice() {
-                ["VERSION", "1", tick] => {
+                ["VERSION", "1" | "2", tick] => {
                     mem.tick = tick.parse().unwrap_or(1);
                 }
                 ["PY", py, w, cnt, lt] => {
@@ -555,6 +592,9 @@ impl PersonalMemory {
                                 last_tick: lt.parse().unwrap_or(1),
                             },
                         );
+                }
+                ["EN", low, w] => {
+                    mem.english_words.insert((*low).to_string(), (*w).to_string());
                 }
                 ["U", w, cnt, lt] => {
                     mem.unigrams.insert(
@@ -607,9 +647,64 @@ impl PersonalMemory {
                 ["BAN", w] => {
                     mem.banned.insert((*w).to_string());
                 }
+                ["KNN", app, tick, tok, hex] => {
+                    if let Some(vec) = decode_i8_vec_hex(hex) {
+                        if mem.knn_ring.len() < mem.knn_capacity {
+                            mem.knn_ring.push(KnnEntry {
+                                vec,
+                                token: (*tok).to_string(),
+                                app: AppContext::from_str_tag(app),
+                                tick: tick.parse().unwrap_or(1),
+                            });
+                        }
+                    }
+                }
                 _ => {}
             }
         }
+        mem.knn_write_idx = mem.knn_ring.len() % mem.knn_capacity;
         Ok(mem)
     }
+}
+
+fn sanitize_tsv(s: &str) -> String {
+    if !s.contains(['\t', '\n', '\r']) {
+        return s.to_string();
+    }
+    s.chars()
+        .filter(|&c| !matches!(c, '\t' | '\n' | '\r'))
+        .collect()
+}
+
+fn encode_i8_vec_hex(v: &[i8; CONTEXT_EMBED_DIM]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(CONTEXT_EMBED_DIM * 2);
+    for &b in v {
+        let u = b as u8;
+        out.push(HEX[(u >> 4) as usize] as char);
+        out.push(HEX[(u & 0x0F) as usize] as char);
+    }
+    out
+}
+
+fn decode_i8_vec_hex(hex: &str) -> Option<[i8; CONTEXT_EMBED_DIM]> {
+    let bytes = hex.as_bytes();
+    if bytes.len() != CONTEXT_EMBED_DIM * 2 {
+        return None;
+    }
+    let hex_val = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    };
+    let mut out = [0i8; CONTEXT_EMBED_DIM];
+    for i in 0..CONTEXT_EMBED_DIM {
+        let hi = hex_val(bytes[i * 2])?;
+        let lo = hex_val(bytes[i * 2 + 1])?;
+        out[i] = ((hi << 4) | lo) as i8;
+    }
+    Some(out)
 }

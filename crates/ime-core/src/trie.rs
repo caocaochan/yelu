@@ -45,6 +45,120 @@ impl PinyinLexicon {
         Self::default()
     }
 
+    pub fn reserve_bulk(&mut self, zh_entries: usize) {
+        self.exact.reserve(zh_entries / 2);
+        self.abbrev.reserve(zh_entries / 4);
+        self.first_char_abbrev.reserve(zh_entries / 5);
+    }
+
+    /// Fast bulk insert used by `load_binary_dict`: skips per-entry sorting; caller MUST call
+    /// `finalize_bulk()` once after all entries are pushed.
+    pub fn insert_bulk(&mut self, pinyin_spaced: &str, word: String, log_prob: f32) {
+        let syls: Vec<&str> = pinyin_spaced
+            .split(|c: char| c == ' ' || c == '\'')
+            .filter(|s| !s.is_empty())
+            .collect();
+        if syls.is_empty() {
+            return;
+        }
+        let key = if !pinyin_spaced.contains(' ') {
+            pinyin_spaced.to_string()
+        } else {
+            syls.join("'")
+        };
+        self.exact.entry(key.clone()).or_default().push(WordEntry {
+            text: word.clone(),
+            log_prob,
+        });
+
+        if syls.len() >= 2 && syls.len() <= 4 {
+            let py_box: Box<str> = key.into_boxed_str();
+            let init_key: String = syls
+                .iter()
+                .map(|s| syllable_initial(s))
+                .collect::<Vec<_>>()
+                .join("'");
+            self.abbrev.entry(init_key).or_default().push(AbbrevEntry {
+                text: word.clone(),
+                log_prob,
+                pinyin: py_box.clone(),
+            });
+            let first_key: String = syls
+                .iter()
+                .filter_map(|s| syllable_first_char(s))
+                .collect();
+            if first_key.len() == syls.len() {
+                self.first_char_abbrev
+                    .entry(first_key)
+                    .or_default()
+                    .push(AbbrevEntry {
+                        text: word,
+                        log_prob,
+                        pinyin: py_box,
+                    });
+            }
+        } else if syls.len() == 1 && log_prob > -6.5 {
+            let py_box: Box<str> = key.into_boxed_str();
+            let init = syllable_initial(syls[0]).to_string();
+            self.abbrev.entry(init).or_default().push(AbbrevEntry {
+                text: word.clone(),
+                log_prob,
+                pinyin: py_box.clone(),
+            });
+            if let Some(ch) = syllable_first_char(syls[0]) {
+                self.first_char_abbrev
+                    .entry(ch.to_string())
+                    .or_default()
+                    .push(AbbrevEntry {
+                        text: word,
+                        log_prob,
+                        pinyin: py_box,
+                    });
+            }
+        }
+    }
+
+    /// Sort, deduplicate, and truncate every bucket once + rebuild `syllable_prefixes`
+    /// from the 400 unique Mandarin syllables (O(unique_syls) instead of O(396K)!).
+    pub fn finalize_bulk(&mut self) {
+        for (key, vec) in &mut self.exact {
+            let cap = if key.contains('\'') { 128 } else { 2048 };
+            vec.sort_by(|a, b| b.log_prob.total_cmp(&a.log_prob));
+            let mut seen = std::collections::HashSet::with_capacity(vec.len().min(cap * 2));
+            vec.retain(|e| seen.insert(e.text.clone()));
+            if vec.len() > cap {
+                vec.truncate(cap);
+            }
+        }
+        for (key, vec) in &mut self.abbrev {
+            let cap = if key.contains('\'') { 24 } else { 10 };
+            dedup_sort_truncate_abbrev(vec, cap);
+        }
+        for (key, vec) in &mut self.first_char_abbrev {
+            let cap = if key.len() >= 2 { 24 } else { 10 };
+            dedup_sort_truncate_abbrev(vec, cap);
+        }
+
+        // Rebuild syllable_prefixes cleanly from all unique syllables present in `exact`
+        let mut uniq_syls: std::collections::HashSet<&str> = std::collections::HashSet::with_capacity(512);
+        for key in self.exact.keys() {
+            for syl in key.split('\'') {
+                if !syl.is_empty() {
+                    uniq_syls.insert(syl);
+                }
+            }
+        }
+        self.syllable_prefixes.clear();
+        for syl in uniq_syls {
+            for end in 1..syl.len() {
+                self.syllable_prefixes
+                    .entry(syl[..end].to_string())
+                    .or_default()
+                    .push(syl.to_string());
+            }
+        }
+    }
+
     pub fn insert(&mut self, pinyin_spaced: &str, word: impl Into<String>, log_prob: f32) {
         let word = word.into();
         let syls: Vec<&str> = pinyin_spaced
@@ -361,6 +475,16 @@ pub(crate) fn push_sorted(vec: &mut Vec<WordEntry>, item: WordEntry, max_len: us
     }
     vec.push(item);
     vec.sort_by(|a, b| b.log_prob.total_cmp(&a.log_prob));
+    if vec.len() > max_len {
+        vec.truncate(max_len);
+    }
+}
+
+fn dedup_sort_truncate_abbrev(vec: &mut Vec<AbbrevEntry>, max_len: usize) {
+    vec.sort_by(|a, b| b.log_prob.total_cmp(&a.log_prob));
+    let mut seen: std::collections::HashSet<(String, Box<str>)> =
+        std::collections::HashSet::with_capacity(vec.len().min(max_len * 2));
+    vec.retain(|e| seen.insert((e.text.clone(), e.pinyin.clone())));
     if vec.len() > max_len {
         vec.truncate(max_len);
     }

@@ -18,13 +18,15 @@ use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::panic::catch_unwind;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
-use ime_ipc::{ClientRequest, DaemonResponse, CLSID_TIP_U128};
+use ime_ipc::{ClientRequest, DaemonResponse, CLSID_TIP_U128, WM_YELU_SELECT_CANDIDATE};
 use windows::core::{implement, w, IUnknown, Interface, GUID, HRESULT};
 use windows::Win32::Foundation::{
-    BOOL, CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, COLORREF, E_FAIL, HMODULE, LPARAM,
-    POINT, RECT, S_FALSE, S_OK, WPARAM,
+    BOOL, CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, COLORREF, E_FAIL, HMODULE, HWND,
+    LPARAM, LRESULT, POINT, RECT, S_FALSE, S_OK, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
     ClientToScreen, CreateBitmap, CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC,
@@ -37,10 +39,11 @@ use windows::Win32::System::Com::{IClassFactory, IClassFactory_Impl};
 use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
 use windows::Win32::System::Ole::{CONNECT_E_CANNOTCONNECT, CONNECT_E_NOCONNECTION};
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
-use windows::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
+use windows::Win32::System::SystemServices::{DLL_PROCESS_ATTACH, DLL_PROCESS_DETACH};
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, GetKeyboardState, ToUnicode};
 use windows::Win32::UI::TextServices::{
+    GUID_COMPARTMENT_EMPTYCONTEXT, GUID_COMPARTMENT_KEYBOARD_DISABLED,
     GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION, GUID_COMPARTMENT_KEYBOARD_OPENCLOSE,
     GUID_LBI_INPUTMODE, ITfCompartment, ITfCompartmentEventSink, ITfCompartmentEventSink_Impl,
     ITfCompartmentMgr, ITfComposition, ITfCompositionSink, ITfCompositionSink_Impl, ITfContext,
@@ -50,21 +53,30 @@ use windows::Win32::UI::TextServices::{
     ITfLangBarItem_Impl, ITfMenu, ITfRange, ITfSource, ITfSource_Impl, ITfTextInputProcessorEx,
     ITfTextInputProcessorEx_Impl, ITfTextInputProcessor_Impl, ITfThreadFocusSink,
     ITfThreadFocusSink_Impl, ITfThreadMgr, ITfThreadMgrEventSink, ITfThreadMgrEventSink_Impl,
-    INSERT_TEXT_AT_SELECTION_FLAGS, TF_ANCHOR_END, TF_CONVERSIONMODE_ALPHANUMERIC,
-    TF_CONVERSIONMODE_NATIVE, TF_ES_ASYNCDONTCARE, TF_ES_READWRITE, TF_IAS_QUERYONLY,
-    TF_INVALID_COOKIE, TF_LANGBARITEMINFO, TF_LBI_CLK_RIGHT, TF_LBI_ICON, TF_LBI_STATUS,
-    TF_LBI_STYLE_BTN_BUTTON, TF_LBI_STYLE_SHOWNINTRAY, TF_LBI_TEXT, TF_LBI_TOOLTIP,
-    TF_MOD_CONTROL, TF_PRESERVEDKEY, TF_SELECTION, TfLBIClick,
+    INSERT_TEXT_AT_SELECTION_FLAGS, TF_ANCHOR_END, TF_ANCHOR_START,
+    TF_CONVERSIONMODE_ALPHANUMERIC, TF_CONVERSIONMODE_NATIVE, TF_DEFAULT_SELECTION,
+    TF_ES_ASYNCDONTCARE, TF_ES_READ, TF_ES_READWRITE, TF_IAS_QUERYONLY, TF_INVALID_COOKIE,
+    TF_LANGBARITEMINFO, TF_LBI_CLK_RIGHT, TF_LBI_ICON, TF_LBI_STATUS, TF_LBI_STYLE_BTN_BUTTON,
+    TF_LBI_STYLE_SHOWNINTRAY, TF_LBI_TEXT, TF_LBI_TOOLTIP, TF_MOD_CONTROL, TF_PRESERVEDKEY,
+    TF_SELECTION, TfLBIClick,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, CreateIconIndirect, GetCursorPos, GetGUIThreadInfo,
-    GetSystemMetrics, ASFW_ANY, GUITHREADINFO, HICON, ICONINFO, SM_CXSMICON,
+    AllowSetForegroundWindow, ChangeWindowMessageFilterEx, CreateIconIndirect, CreateWindowExW,
+    DefWindowProcW, DestroyWindow, GetClassNameW, GetCursorPos, GetGUIThreadInfo,
+    GetSystemMetrics, GetWindowLongPtrW, GetWindowLongW, RegisterClassExW, SendMessageW,
+    SetWindowLongPtrW, UnregisterClassW, ASFW_ANY, CREATESTRUCTW, GUITHREADINFO, GWLP_USERDATA,
+    GWL_STYLE, HICON, HWND_MESSAGE, ICONINFO, MSGFLT_ALLOW, SM_CXSMICON, WM_CREATE, WM_NCDESTROY,
+    WNDCLASSEXW,
 };
 
 use crate::pipe_client::PipeClient;
 
 static DLL_HMODULE: AtomicUsize = AtomicUsize::new(0);
 static LIVE_OBJECTS: AtomicUsize = AtomicUsize::new(0);
+static NEXT_SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
+
+const EM_GETPASSWORDCHAR: u32 = 0x00D2;
+const ES_PASSWORD: i32 = 0x0020;
 
 pub const CLSID_LINGTYPE_TIP: GUID = GUID::from_u128(CLSID_TIP_U128);
 
@@ -80,6 +92,10 @@ const PK_CTRL_SPACE: TF_PRESERVEDKEY = TF_PRESERVEDKEY {
 pub extern "system" fn DllMain(hinst: HMODULE, reason: u32, _reserved: *mut c_void) -> BOOL {
     if reason == DLL_PROCESS_ATTACH {
         DLL_HMODULE.store(hinst.0 as usize, Ordering::Relaxed);
+    } else if reason == DLL_PROCESS_DETACH {
+        unsafe {
+            let _ = UnregisterClassW(w!("YeluTsfClickCallbackClass"), hinst);
+        }
     }
     BOOL(1)
 }
@@ -156,9 +172,15 @@ struct TipInner {
     pipe: Rc<RefCell<PipeClient>>,
     session_id: u64,
     english_mode: Rc<Cell<bool>>,
-    is_composing: bool,
-    in_prediction_mode: bool,
-    last_committed_cjk: bool,
+    is_password_field: bool,
+    is_code_app: bool,
+    is_composing: Rc<Cell<bool>>,
+    in_prediction_mode: Rc<Cell<bool>>,
+    last_committed_cjk: Rc<Cell<bool>>,
+    last_committed_ascii: Rc<Cell<bool>>,
+    click_hwnd: Option<HWND>,
+    shift_tap_armed: bool,
+    shift_down_time: Option<Instant>,
 }
 
 fn notify_lang_bar_sinks(sinks: &Rc<RefCell<Vec<(u32, ITfLangBarItemSink)>>>) {
@@ -189,6 +211,8 @@ impl LingTypeTip {
             None
         };
         let pid = unsafe { GetCurrentProcessId() } as u64;
+        let seq = NEXT_SESSION_SEQ.fetch_add(1, Ordering::Relaxed) & 0xFFFF_FFFF;
+        let session_id = (pid << 32) | seq;
         Self {
             inner: RefCell::new(TipInner {
                 thread_mgr: None,
@@ -201,11 +225,17 @@ impl LingTypeTip {
                 lang_bar_sinks: Rc::new(RefCell::new(Vec::new())),
                 composition: Rc::new(RefCell::new(None)),
                 pipe: Rc::new(RefCell::new(PipeClient::new(hmod))),
-                session_id: pid,
+                session_id,
                 english_mode: Rc::new(Cell::new(false)),
-                is_composing: false,
-                in_prediction_mode: false,
-                last_committed_cjk: false,
+                is_password_field: false,
+                is_code_app: false,
+                is_composing: Rc::new(Cell::new(false)),
+                in_prediction_mode: Rc::new(Cell::new(false)),
+                last_committed_cjk: Rc::new(Cell::new(false)),
+                last_committed_ascii: Rc::new(Cell::new(false)),
+                click_hwnd: None,
+                shift_tap_armed: false,
+                shift_down_time: None,
             }),
         }
     }
@@ -213,6 +243,11 @@ impl LingTypeTip {
 
 impl Drop for LingTypeTip {
     fn drop(&mut self) {
+        if let Some(ch) = self.inner.borrow_mut().click_hwnd.take() {
+            unsafe {
+                let _ = DestroyWindow(ch);
+            }
+        }
         LIVE_OBJECTS.fetch_sub(1, Ordering::AcqRel);
     }
 }
@@ -227,9 +262,10 @@ impl LingTypeTip_Impl {
             inner.thread_mgr = Some(tm.clone());
             inner.client_id = tid;
             inner.english_mode.set(false);
-            inner.is_composing = false;
-            inner.in_prediction_mode = false;
-            inner.last_committed_cjk = false;
+            inner.is_composing.set(false);
+            inner.in_prediction_mode.set(false);
+            inner.last_committed_cjk.set(false);
+            inner.last_committed_ascii.set(false);
         }
 
         // Advise ITfThreadMgrEventSink and ITfThreadFocusSink
@@ -336,18 +372,52 @@ impl LingTypeTip_Impl {
             }
         }
 
-        // Notify daemon of host process
-        let proc_name = current_process_exe_name();
-        trace_log(&format!("ActivateEx OK in `{proc_name}` tid={tid}"));
-        let (pipe_rc, sid) = {
+        // Create UIPI-whitelisted message-only callback window on this STA thread so clicking
+        // candidates in `ime-daemon`'s popup commits directly inside the host process (even elevated/admin!).
+        let click_hwnd = {
             let inner = self.inner.borrow();
+            create_click_callback_window(ClickCallbackState {
+                thread_mgr: tm.clone(),
+                client_id: tid,
+                composition: inner.composition.clone(),
+                pipe: inner.pipe.clone(),
+                session_id: inner.session_id,
+                english_mode: inner.english_mode.clone(),
+                is_composing: inner.is_composing.clone(),
+                in_prediction_mode: inner.in_prediction_mode.clone(),
+                last_committed_cjk: inner.last_committed_cjk.clone(),
+                last_committed_ascii: inner.last_committed_ascii.clone(),
+            })
+        };
+
+        // Notify daemon of host process & initial password/disabled context status
+        let proc_name = current_process_exe_name();
+        let is_pw = is_password_or_disabled_context(None, None, Some(tm));
+        let is_code = is_code_process(&proc_name);
+        trace_log(&format!("ActivateEx OK in `{proc_name}` tid={tid} pw={is_pw} code={is_code}"));
+        let (pipe_rc, sid) = {
+            let mut inner = self.inner.borrow_mut();
+            inner.is_password_field = is_pw;
+            inner.is_code_app = is_code;
+            inner.click_hwnd = click_hwnd;
+            inner.last_committed_ascii.set(false);
+            inner.shift_tap_armed = false;
+            inner.shift_down_time = None;
             (inner.pipe.clone(), inner.session_id)
         };
         let _ = pipe_rc.borrow_mut().send(&ClientRequest::FocusChanged {
             session_id: sid,
             process_name: proc_name,
-            is_password_field: false,
+            is_password_field: is_pw,
         });
+        if let Some(ch) = click_hwnd {
+            let _ = pipe_rc
+                .borrow_mut()
+                .send(&ClientRequest::RegisterCallbackHwnd {
+                    session_id: sid,
+                    hwnd: ch.0 as usize as u64,
+                });
+        }
         Ok(())
     }
 
@@ -384,17 +454,47 @@ impl LingTypeTip_Impl {
         let _ = unsafe { ctx.RequestEditSession(cid, &session, TF_ES_ASYNCDONTCARE | TF_ES_READWRITE) };
     }
 
+    /// Request a lightweight read-only TSF edit session to pull up to 48 UTF-16 chars
+    /// immediately left of the caret into `ime-daemon` (gives neural LM & Auto-联想 live
+    /// document context when clicking into existing sentences or moving the caret).
+    fn request_surrounding_text(&self, ctx: &ITfContext) {
+        let (cid, pipe_rc, sid, cjk_rc, ascii_rc, is_pw) = {
+            let inner = self.inner.borrow();
+            (
+                inner.client_id,
+                inner.pipe.clone(),
+                inner.session_id,
+                inner.last_committed_cjk.clone(),
+                inner.last_committed_ascii.clone(),
+                inner.is_password_field,
+            )
+        };
+        if is_pw {
+            return;
+        }
+        let session: ITfEditSession = ReadSurroundingTextSession {
+            ctx: ctx.clone(),
+            pipe: pipe_rc,
+            session_id: sid,
+            last_committed_cjk: cjk_rc,
+            last_committed_ascii: ascii_rc,
+        }
+        .into();
+        let _ = unsafe { ctx.RequestEditSession(cid, &session, TF_ES_ASYNCDONTCARE | TF_ES_READ) };
+    }
+
     /// Set Chinese (`false`) vs English passthrough (`true`) mode, updating both TSF compartments,
     /// clearing any active composition/popup when turning IME off, and refreshing the taskbar `中`/`英` icon.
     fn apply_english_mode(&self, now_english: bool, pic: Option<&ITfContext>, write_compartments: bool) {
         let (tm_opt, tid, had_comp, pipe_rc, sid, sinks_rc) = {
-            let mut inner = self.inner.borrow_mut();
+            let inner = self.inner.borrow();
             inner.english_mode.set(now_english);
-            let had_comp = inner.is_composing || inner.composition.borrow().is_some();
+            let had_comp = inner.is_composing.get() || inner.composition.borrow().is_some();
             if now_english {
-                inner.is_composing = false;
-                inner.in_prediction_mode = false;
-                inner.last_committed_cjk = false;
+                inner.is_composing.set(false);
+                inner.in_prediction_mode.set(false);
+                inner.last_committed_cjk.set(false);
+                inner.last_committed_ascii.set(false);
             }
             (
                 inner.thread_mgr.clone(),
@@ -459,6 +559,56 @@ impl LingTypeTip_Impl {
         self.apply_english_mode(next, pic, true);
     }
 
+    /// Handle a solo `Shift` release (no intervening key, not held >= 450 ms):
+    /// - If currently composing in Chinese mode, commits the raw ASCII preedit first (like
+    ///   Microsoft Pinyin / Sogou) so typed English words aren't lost.
+    /// - Toggles `中` <-> `英` cleanly while returning `false` so the host app still sees
+    ///   matching `WM_KEYUP(VK_SHIFT)` and never suffers stuck-Shift issues.
+    fn try_handle_shift_tap_up(&self, pic: Option<&ITfContext>, vk: u16) {
+        if !is_shift_vk(vk) {
+            return;
+        }
+        let (armed, down_time, was_composing, was_english, is_pw, pipe_rc, sid) = {
+            let mut inner = self.inner.borrow_mut();
+            let armed = std::mem::replace(&mut inner.shift_tap_armed, false);
+            let down_time = inner.shift_down_time.take();
+            (
+                armed,
+                down_time,
+                inner.is_composing.get(),
+                inner.english_mode.get(),
+                inner.is_password_field,
+                inner.pipe.clone(),
+                inner.session_id,
+            )
+        };
+        if !armed || is_pw {
+            return;
+        }
+        if down_time.is_some_and(|t| t.elapsed() > Duration::from_millis(450)) {
+            return;
+        }
+
+        // If switching from Chinese -> English mid-composition, commit raw buffer via Enter first!
+        if !was_english && was_composing {
+            if let Some(DaemonResponse::Action {
+                commit_text: Some(raw_commit),
+                ..
+            }) = pipe_rc.borrow_mut().send(&ClientRequest::KeyEvent {
+                session_id: sid,
+                vk_code: 0x0D, // VK_RETURN commits raw ASCII literally
+                ch: None,
+                modifiers: 0,
+            }) {
+                if let Some(ctx) = pic {
+                    self.apply_daemon_action(ctx, Some(raw_commit), String::new());
+                }
+            }
+        }
+
+        self.apply_english_mode(!was_english, pic, true);
+    }
+
     /// Read live English passthrough state — respects both our local flag (toggled by direct
     /// `Ctrl+Space` or taskbar click) AND Windows CTF `GUID_COMPARTMENT_KEYBOARD_OPENCLOSE == 0`!
     fn effective_english_mode(&self) -> bool {
@@ -495,7 +645,7 @@ impl ITfTextInputProcessor_Impl for LingTypeTip_Impl {
 
     fn Deactivate(&self) -> windows::core::Result<()> {
         trace_log("Deactivate()");
-        let (tm, tid, cookie, fcookie, oc_cookie, lb_item, pipe_rc, sid) = {
+        let (tm, tid, cookie, fcookie, oc_cookie, lb_item, click_hwnd, pipe_rc, sid) = {
             let mut inner = self.inner.borrow_mut();
             let tm = inner.thread_mgr.take();
             let tid = inner.client_id;
@@ -503,12 +653,16 @@ impl ITfTextInputProcessor_Impl for LingTypeTip_Impl {
             let fcookie = inner.thread_focus_sink_cookie;
             let oc_cookie = inner.openclose_sink_cookie;
             let lb_item = inner.lang_bar_item.take();
+            let click_hwnd = inner.click_hwnd.take();
             inner.thread_mgr_sink_cookie = TF_INVALID_COOKIE;
             inner.thread_focus_sink_cookie = TF_INVALID_COOKIE;
             inner.openclose_sink_cookie = TF_INVALID_COOKIE;
-            inner.is_composing = false;
-            inner.in_prediction_mode = false;
-            inner.last_committed_cjk = false;
+            inner.is_composing.set(false);
+            inner.in_prediction_mode.set(false);
+            inner.last_committed_cjk.set(false);
+            inner.last_committed_ascii.set(false);
+            inner.shift_tap_armed = false;
+            inner.shift_down_time = None;
             *inner.composition.borrow_mut() = None;
             (
                 tm,
@@ -517,10 +671,22 @@ impl ITfTextInputProcessor_Impl for LingTypeTip_Impl {
                 fcookie,
                 oc_cookie,
                 lb_item,
+                click_hwnd,
                 inner.pipe.clone(),
                 inner.session_id,
             )
         };
+        if let Some(ch) = click_hwnd {
+            unsafe {
+                let _ = DestroyWindow(ch);
+            }
+            let _ = pipe_rc
+                .borrow_mut()
+                .send(&ClientRequest::RegisterCallbackHwnd {
+                    session_id: sid,
+                    hwnd: 0,
+                });
+        }
         if let Some(tm) = tm {
             if let Ok(comp_mgr) = tm.cast::<ITfCompartmentMgr>() {
                 if oc_cookie != TF_INVALID_COOKIE {
@@ -581,23 +747,44 @@ impl ITfThreadMgrEventSink_Impl for LingTypeTip_Impl {
 
     fn OnSetFocus(
         &self,
-        _pdimfocus: Option<&ITfDocumentMgr>,
+        pdimfocus: Option<&ITfDocumentMgr>,
         _pdimprevfocus: Option<&ITfDocumentMgr>,
     ) -> windows::core::Result<()> {
         let proc_name = current_process_exe_name();
-        let (pipe_rc, sid) = {
+        let tm_opt = self.inner.borrow().thread_mgr.clone();
+        let is_pw = is_password_or_disabled_context(None, pdimfocus, tm_opt.as_ref());
+        let is_code = is_code_process(&proc_name);
+        let (pipe_rc, sid, click_hwnd) = {
             let mut inner = self.inner.borrow_mut();
-            inner.is_composing = false;
-            inner.in_prediction_mode = false;
-            inner.last_committed_cjk = false;
+            inner.is_password_field = is_pw;
+            inner.is_code_app = is_code;
+            inner.is_composing.set(false);
+            inner.in_prediction_mode.set(false);
+            inner.last_committed_cjk.set(false);
+            inner.last_committed_ascii.set(false);
+            inner.shift_tap_armed = false;
+            inner.shift_down_time = None;
             *inner.composition.borrow_mut() = None;
-            (inner.pipe.clone(), inner.session_id)
+            (inner.pipe.clone(), inner.session_id, inner.click_hwnd)
         };
         let _ = pipe_rc.borrow_mut().send(&ClientRequest::FocusChanged {
             session_id: sid,
             process_name: proc_name,
-            is_password_field: false,
+            is_password_field: is_pw,
         });
+        if let Some(ch) = click_hwnd {
+            let _ = pipe_rc
+                .borrow_mut()
+                .send(&ClientRequest::RegisterCallbackHwnd {
+                    session_id: sid,
+                    hwnd: ch.0 as usize as u64,
+                });
+        }
+        if !is_pw {
+            if let Some(ctx) = pdimfocus.and_then(|dm| unsafe { dm.GetTop() }.ok()) {
+                self.request_surrounding_text(&ctx);
+            }
+        }
         Ok(())
     }
 
@@ -613,23 +800,36 @@ impl ITfThreadMgrEventSink_Impl for LingTypeTip_Impl {
 impl ITfThreadFocusSink_Impl for LingTypeTip_Impl {
     fn OnSetThreadFocus(&self) -> windows::core::Result<()> {
         let proc_name = current_process_exe_name();
-        let (pipe_rc, sid) = {
-            let inner = self.inner.borrow();
-            (inner.pipe.clone(), inner.session_id)
+        let tm_opt = self.inner.borrow().thread_mgr.clone();
+        let is_pw = is_password_or_disabled_context(None, None, tm_opt.as_ref());
+        let (pipe_rc, sid, click_hwnd) = {
+            let mut inner = self.inner.borrow_mut();
+            inner.is_password_field = is_pw;
+            (inner.pipe.clone(), inner.session_id, inner.click_hwnd)
         };
         let _ = pipe_rc.borrow_mut().send(&ClientRequest::FocusChanged {
             session_id: sid,
             process_name: proc_name,
-            is_password_field: false,
+            is_password_field: is_pw,
         });
+        if let Some(ch) = click_hwnd {
+            let _ = pipe_rc
+                .borrow_mut()
+                .send(&ClientRequest::RegisterCallbackHwnd {
+                    session_id: sid,
+                    hwnd: ch.0 as usize as u64,
+                });
+        }
         Ok(())
     }
 
     fn OnKillThreadFocus(&self) -> windows::core::Result<()> {
         let (pipe_rc, sid) = {
             let mut inner = self.inner.borrow_mut();
-            inner.is_composing = false;
-            inner.in_prediction_mode = false;
+            inner.is_composing.set(false);
+            inner.in_prediction_mode.set(false);
+            inner.shift_tap_armed = false;
+            inner.shift_down_time = None;
             (inner.pipe.clone(), inner.session_id)
         };
         let _ = pipe_rc
@@ -649,31 +849,67 @@ impl ITfKeyEventSink_Impl for LingTypeTip_Impl {
     /// or call OnKeyDown directly.
     fn OnTestKeyDown(
         &self,
-        _pic: Option<&ITfContext>,
+        pic: Option<&ITfContext>,
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> windows::core::Result<BOOL> {
         let vk = (wparam.0 & 0xFFFF) as u16;
-        // Never intercept bare modifier keys (Shift, Ctrl, Alt, Win)
-        if matches!(vk, 0x10..=0x12 | 0x5B | 0x5C | 0xA0..=0xA5) {
+        let (modifiers, win_down) = current_modifiers();
+
+        // Track solo Shift tap (`Shift` down -> no other key -> `Shift` up) for quick 中/英 toggle!
+        if is_shift_vk(vk) {
+            let is_repeat = ((lparam.0 >> 30) & 1) != 0;
+            let other_mods = (modifiers & 1) != 0 || (modifiers & 4) != 0 || win_down;
+            let mut inner = self.inner.borrow_mut();
+            if is_repeat || other_mods {
+                inner.shift_tap_armed = false;
+            } else if !inner.shift_tap_armed {
+                inner.shift_tap_armed = true;
+                inner.shift_down_time = Some(Instant::now());
+            }
+            return Ok(BOOL(0));
+        }
+        // Any other key pressed while Shift is held immediately disarms solo-Shift tap!
+        if self.inner.borrow().shift_tap_armed {
+            self.inner.borrow_mut().shift_tap_armed = false;
+        }
+        // Never intercept bare modifier keys (Ctrl, Alt, Win)
+        if matches!(vk, 0x11 | 0x12 | 0x5B | 0x5C | 0xA2..=0xA5) {
             return Ok(BOOL(0));
         }
 
-        let (modifiers, win_down) = current_modifiers();
+        // Security guard: never intercept keystrokes in password fields or TSF-disabled contexts!
+        let is_pw = is_password_or_disabled_context(pic, None, None);
+        if is_pw {
+            self.inner.borrow_mut().is_password_field = true;
+            return Ok(BOOL(0));
+        } else if self.inner.borrow().is_password_field {
+            self.inner.borrow_mut().is_password_field = false;
+        }
+
         let ch = vk_to_char(vk, lparam);
         let english_mode = self.effective_english_mode();
-        let (is_composing, in_pred, last_cjk, pipe_rc, sid) = {
+        let (is_composing, in_pred, last_cjk, last_ascii, is_code, pipe_rc, sid) = {
             let inner = self.inner.borrow();
             (
-                inner.is_composing,
-                inner.in_prediction_mode,
-                inner.last_committed_cjk,
+                inner.is_composing.get(),
+                inner.in_prediction_mode.get(),
+                inner.last_committed_cjk.get(),
+                inner.last_committed_ascii.get(),
+                inner.is_code_app,
                 inner.pipe.clone(),
                 inner.session_id,
             )
         };
 
-        let eat = should_eat_key(
+        // When user moves the caret in idle state (arrows/Home/End/PgUp/PgDn), refresh surrounding text!
+        if !is_composing && !english_mode && matches!(vk, 0x21..=0x28) {
+            if let Some(ctx) = pic {
+                self.request_surrounding_text(ctx);
+            }
+        }
+
+        let eat = should_eat_key_ctx(
             vk,
             ch,
             modifiers,
@@ -682,12 +918,14 @@ impl ITfKeyEventSink_Impl for LingTypeTip_Impl {
             is_composing,
             in_pred,
             last_cjk,
+            last_ascii,
+            is_code,
         );
 
         // If user is in Proactive Prediction Mode and hits a non-eaten key (Space, Enter,
         // Backspace, arrows, etc.), immediately dismiss the prediction bar without eating the key!
         if !eat && !english_mode && !is_composing && in_pred {
-            self.inner.borrow_mut().in_prediction_mode = false;
+            self.inner.borrow().in_prediction_mode.set(false);
             let _ = pipe_rc
                 .borrow_mut()
                 .send(&ClientRequest::ResetSession { session_id: sid });
@@ -698,10 +936,12 @@ impl ITfKeyEventSink_Impl for LingTypeTip_Impl {
 
     fn OnTestKeyUp(
         &self,
-        _pic: Option<&ITfContext>,
-        _wparam: WPARAM,
+        pic: Option<&ITfContext>,
+        wparam: WPARAM,
         _lparam: LPARAM,
     ) -> windows::core::Result<BOOL> {
+        let vk = (wparam.0 & 0xFFFF) as u16;
+        self.try_handle_shift_tap_up(pic, vk);
         Ok(BOOL(0))
     }
 
@@ -712,7 +952,13 @@ impl ITfKeyEventSink_Impl for LingTypeTip_Impl {
         lparam: LPARAM,
     ) -> windows::core::Result<BOOL> {
         let vk = (wparam.0 & 0xFFFF) as u16;
-        if matches!(vk, 0x10..=0x12 | 0x5B | 0x5C | 0xA0..=0xA5) {
+        if is_shift_vk(vk) {
+            return Ok(BOOL(0));
+        }
+        if self.inner.borrow().shift_tap_armed {
+            self.inner.borrow_mut().shift_tap_armed = false;
+        }
+        if matches!(vk, 0x11 | 0x12 | 0x5B | 0x5C | 0xA2..=0xA5) {
             return Ok(BOOL(0));
         }
 
@@ -727,8 +973,8 @@ impl ITfKeyEventSink_Impl for LingTypeTip_Impl {
             return Ok(BOOL(1));
         }
 
-        // In English passthrough mode, let EVERY key go straight to the host app untouched!
-        if self.effective_english_mode() {
+        // In English passthrough mode or password/disabled fields, pass EVERY key untouched!
+        if self.effective_english_mode() || is_password_or_disabled_context(pic, None, None) {
             return Ok(BOOL(0));
         }
 
@@ -755,22 +1001,24 @@ impl ITfKeyEventSink_Impl for LingTypeTip_Impl {
         }) = resp
         else {
             // Daemon unreachable: never drop keys — reset local state and pass through cleanly!
-            let mut inner = self.inner.borrow_mut();
-            inner.is_composing = false;
-            inner.in_prediction_mode = false;
+            let inner = self.inner.borrow();
+            inner.is_composing.set(false);
+            inner.in_prediction_mode.set(false);
             return Ok(BOOL(0));
         };
 
         {
-            let mut inner = self.inner.borrow_mut();
-            inner.is_composing = !preedit.is_empty();
-            inner.in_prediction_mode = prediction_mode;
+            let inner = self.inner.borrow();
+            inner.is_composing.set(!preedit.is_empty());
+            inner.in_prediction_mode.set(prediction_mode);
             if let Some(ref committed) = commit_text {
                 if let Some(last_ch) = committed.chars().last() {
-                    inner.last_committed_cjk = is_cjk_char(last_ch);
+                    inner.last_committed_cjk.set(is_cjk_or_zh_punct(last_ch));
+                    inner.last_committed_ascii.set(last_ch.is_ascii_alphanumeric());
                 }
             } else if !consumed && matches!(vk, 0x0D | 0x08 | 0x20) {
-                inner.last_committed_cjk = false;
+                inner.last_committed_cjk.set(false);
+                inner.last_committed_ascii.set(false);
             }
         }
 
@@ -791,10 +1039,12 @@ impl ITfKeyEventSink_Impl for LingTypeTip_Impl {
 
     fn OnKeyUp(
         &self,
-        _pic: Option<&ITfContext>,
-        _wparam: WPARAM,
+        pic: Option<&ITfContext>,
+        wparam: WPARAM,
         _lparam: LPARAM,
     ) -> windows::core::Result<BOOL> {
+        let vk = (wparam.0 & 0xFFFF) as u16;
+        self.try_handle_shift_tap_up(pic, vk);
         Ok(BOOL(0))
     }
 
@@ -818,9 +1068,9 @@ impl ITfCompositionSink_Impl for LingTypeTip_Impl {
         _pcomposition: Option<&ITfComposition>,
     ) -> windows::core::Result<()> {
         let (pipe_rc, sid) = {
-            let mut inner = self.inner.borrow_mut();
-            inner.is_composing = false;
-            inner.in_prediction_mode = false;
+            let inner = self.inner.borrow();
+            inner.is_composing.set(false);
+            inner.in_prediction_mode.set(false);
             *inner.composition.borrow_mut() = None;
             (inner.pipe.clone(), inner.session_id)
         };
@@ -897,7 +1147,33 @@ impl ITfCompartmentEventSink_Impl for CompartmentSink_Impl {
     }
 }
 
+fn is_shift_vk(vk: u16) -> bool {
+    matches!(vk, 0x10 | 0xA0 | 0xA1)
+}
+
+fn is_code_process(proc_name: &str) -> bool {
+    let lower = proc_name.to_ascii_lowercase();
+    let exe = lower.rsplit(['\\', '/']).next().unwrap_or(&lower);
+    matches!(
+        exe,
+        "code.exe"
+            | "windowsterminal.exe"
+            | "wt.exe"
+            | "pwsh.exe"
+            | "powershell.exe"
+            | "cmd.exe"
+            | "devenv.exe"
+            | "idea64.exe"
+            | "clion64.exe"
+            | "rustrover64.exe"
+            | "cursor.exe"
+            | "zed.exe"
+            | "neovide.exe"
+    )
+}
+
 /// Pure, read-only decision matching `ime-core` + `pipe_server::map_win_key`.
+#[allow(dead_code)]
 fn should_eat_key(
     vk: u16,
     ch: Option<char>,
@@ -907,6 +1183,33 @@ fn should_eat_key(
     is_composing: bool,
     in_prediction_mode: bool,
     last_committed_cjk: bool,
+) -> bool {
+    should_eat_key_ctx(
+        vk,
+        ch,
+        modifiers,
+        win_down,
+        english_mode,
+        is_composing,
+        in_prediction_mode,
+        last_committed_cjk,
+        false,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn should_eat_key_ctx(
+    vk: u16,
+    ch: Option<char>,
+    modifiers: u8,
+    win_down: bool,
+    english_mode: bool,
+    is_composing: bool,
+    in_prediction_mode: bool,
+    last_committed_cjk: bool,
+    last_committed_ascii: bool,
+    is_code_app: bool,
 ) -> bool {
     let ctrl = (modifiers & 1) != 0;
     let shift = (modifiers & 2) != 0;
@@ -965,18 +1268,37 @@ fn should_eat_key(
         };
     }
 
-    // Idle state: eat letters A..Z, and smart punctuation ONLY when immediately after CJK!
+    // Idle state: eat letters A..Z, smart punctuation after CJK/ZH-punct,
+    // and opening/Chinese-specific marks (`"`, `<`, `[`, `\`, `^`, `$`) at line start outside code editors.
     if matches!(vk, 0x41..=0x5A) {
         return true;
     }
     if last_committed_cjk && ch.is_some_and(is_smart_punct) {
         return true;
     }
+    if !is_code_app && !last_committed_ascii && ch.is_some_and(is_start_of_line_zh_punct) {
+        return true;
+    }
     false
 }
 
 fn is_smart_punct(c: char) -> bool {
-    matches!(c, '.' | ',' | '?' | '!' | ':' | ';' | '(' | ')')
+    matches!(
+        c,
+        '.' | ',' | '?' | '!' | ':' | ';' | '(' | ')' | '\\' | '<' | '>' | '[' | ']' | '"' | '\'' | '^' | '_' | '$'
+    )
+}
+
+fn is_start_of_line_zh_punct(c: char) -> bool {
+    matches!(c, '"' | '<' | '[' | '\\' | '^' | '$')
+}
+
+fn is_cjk_or_zh_punct(c: char) -> bool {
+    is_cjk_char(c)
+        || matches!(
+            c,
+            '。' | '，' | '？' | '！' | '：' | '；' | '（' | '）' | '【' | '】' | '《' | '》' | '、' | '“' | '”' | '‘' | '’' | '…' | '—' | '￥'
+        )
 }
 
 fn is_cjk_char(c: char) -> bool {
@@ -1149,6 +1471,211 @@ impl ITfEditSession_Impl for CommitAndPreeditSession_Impl {
     }
 }
 
+/// Read-only edit session that inspects up to 48 UTF-16 code units immediately before the
+/// active selection and forwards them to `ime-daemon` for live neural context & punctuation state.
+#[implement(ITfEditSession)]
+struct ReadSurroundingTextSession {
+    ctx: ITfContext,
+    pipe: Rc<RefCell<PipeClient>>,
+    session_id: u64,
+    last_committed_cjk: Rc<Cell<bool>>,
+    last_committed_ascii: Rc<Cell<bool>>,
+}
+
+impl ITfEditSession_Impl for ReadSurroundingTextSession_Impl {
+    fn DoEditSession(&self, ec: u32) -> windows::core::Result<()> {
+        let mut sel = [TF_SELECTION::default()];
+        let mut fetched = 0u32;
+        if unsafe {
+            self.ctx
+                .GetSelection(ec, TF_DEFAULT_SELECTION, &mut sel, &mut fetched)
+        }
+        .is_err()
+            || fetched == 0
+        {
+            return Ok(());
+        }
+        let range_opt = unsafe { ManuallyDrop::take(&mut sel[0].range) };
+        let Some(range) = range_opt else {
+            return Ok(());
+        };
+        let Ok(before) = (unsafe { range.Clone() }) else {
+            return Ok(());
+        };
+        if unsafe { before.Collapse(ec, TF_ANCHOR_START) }.is_err() {
+            return Ok(());
+        }
+        let mut shifted = 0i32;
+        if unsafe { before.ShiftStart(ec, -48, &mut shifted, std::ptr::null()) }.is_err()
+            || shifted == 0
+        {
+            return Ok(());
+        }
+        let mut buf = [0u16; 64];
+        let mut len = 0u32;
+        if unsafe { before.GetText(ec, 0, &mut buf, &mut len) }.is_ok() && len > 0 {
+            let text = String::from_utf16_lossy(&buf[..(len as usize).min(buf.len())]);
+            if let Some(last_ch) = text.trim_end_matches([' ', '\t']).chars().last() {
+                self.last_committed_cjk.set(is_cjk_or_zh_punct(last_ch));
+                self.last_committed_ascii.set(last_ch.is_ascii_alphanumeric());
+            }
+            let _ = self.pipe.borrow_mut().send(&ClientRequest::SurroundingText {
+                session_id: self.session_id,
+                text_before_caret: text,
+            });
+        }
+        Ok(())
+    }
+}
+
+struct ClickCallbackState {
+    thread_mgr: ITfThreadMgr,
+    client_id: u32,
+    composition: Rc<RefCell<Option<ITfComposition>>>,
+    pipe: Rc<RefCell<PipeClient>>,
+    session_id: u64,
+    english_mode: Rc<Cell<bool>>,
+    is_composing: Rc<Cell<bool>>,
+    in_prediction_mode: Rc<Cell<bool>>,
+    last_committed_cjk: Rc<Cell<bool>>,
+    last_committed_ascii: Rc<Cell<bool>>,
+}
+
+fn create_click_callback_window(state: ClickCallbackState) -> Option<HWND> {
+    let raw_mod = DLL_HMODULE.load(Ordering::Relaxed);
+    let hinst = HMODULE(raw_mod as *mut _);
+    let class_name = w!("YeluTsfClickCallbackClass");
+    let wc = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        lpfnWndProc: Some(click_callback_wnd_proc),
+        hInstance: hinst.into(),
+        lpszClassName: class_name,
+        ..Default::default()
+    };
+    unsafe {
+        let _ = RegisterClassExW(&wc);
+    }
+
+    let state_ptr = Box::into_raw(Box::new(state));
+    let hwnd = unsafe {
+        CreateWindowExW(
+            Default::default(),
+            class_name,
+            w!(""),
+            Default::default(),
+            0,
+            0,
+            0,
+            0,
+            HWND_MESSAGE,
+            None,
+            hinst,
+            Some(state_ptr as *const c_void),
+        )
+    };
+    match hwnd {
+        Ok(h) if !h.is_invalid() => {
+            // Explicitly allow Medium-integrity `ime-daemon.exe` to post `WM_YELU_SELECT_CANDIDATE`
+            // into this window even when the host app runs elevated (Admin Terminal / VS Code)!
+            unsafe {
+                let _ = ChangeWindowMessageFilterEx(h, WM_YELU_SELECT_CANDIDATE, MSGFLT_ALLOW, None);
+            }
+            Some(h)
+        }
+        _ => {
+            unsafe {
+                let _ = Box::from_raw(state_ptr);
+            }
+            None
+        }
+    }
+}
+
+unsafe extern "system" fn click_callback_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    catch_unwind(|| match msg {
+        WM_CREATE => {
+            let cs = unsafe { &*(lparam.0 as *const CREATESTRUCTW) };
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize as _);
+            }
+            LRESULT(0)
+        }
+        WM_YELU_SELECT_CANDIDATE => {
+            let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as usize
+                as *const ClickCallbackState;
+            if !ptr.is_null() {
+                let st = unsafe { &*ptr };
+                if !st.english_mode.get() {
+                    let index = (wparam.0 & 0xFF) as u8;
+                    if let Some(DaemonResponse::Action {
+                        consumed: true,
+                        commit_text,
+                        preedit,
+                        prediction_mode,
+                        ..
+                    }) = st.pipe.borrow_mut().send(&ClientRequest::SelectCandidate {
+                        session_id: st.session_id,
+                        index,
+                    }) {
+                        st.is_composing.set(!preedit.is_empty());
+                        st.in_prediction_mode.set(prediction_mode);
+                        if let Some(ref committed) = commit_text {
+                            if let Some(last_ch) = committed.chars().last() {
+                                st.last_committed_cjk.set(is_cjk_or_zh_punct(last_ch));
+                                st.last_committed_ascii.set(last_ch.is_ascii_alphanumeric());
+                            }
+                        }
+                        if let Ok(dm) = unsafe { st.thread_mgr.GetFocus() } {
+                            if let Ok(ctx) = unsafe { dm.GetTop() } {
+                                if commit_text.is_some()
+                                    || !preedit.is_empty()
+                                    || st.composition.borrow().is_some()
+                                {
+                                    let session: ITfEditSession = CommitAndPreeditSession {
+                                        ctx: ctx.clone(),
+                                        commit_text,
+                                        preedit,
+                                        comp_sink: None,
+                                        comp_slot: st.composition.clone(),
+                                        pipe: st.pipe.clone(),
+                                        session_id: st.session_id,
+                                    }
+                                    .into();
+                                    let _ = unsafe {
+                                        ctx.RequestEditSession(
+                                            st.client_id,
+                                            &session,
+                                            TF_ES_ASYNCDONTCARE | TF_ES_READWRITE,
+                                        )
+                                    };
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_NCDESTROY => {
+            let ptr = unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) } as usize
+                as *mut ClickCallbackState;
+            if !ptr.is_null() {
+                unsafe {
+                    let _ = Box::from_raw(ptr);
+                }
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    })
+    .unwrap_or(LRESULT(0))
+}
+
 fn current_modifiers() -> (u8, bool) {
     let mut m = 0u8;
     let mut win_down = false;
@@ -1208,9 +1735,90 @@ fn current_process_exe_name() -> String {
     String::from_utf16_lossy(&buf[..len])
 }
 
-/// Lightweight diagnostic trace writer (`%LOCALAPPDATA%\Yelu\tsf_trace.log`).
-/// Best-effort & silent on error so sandboxed / AppContainer apps are never impacted.
+/// Returns `true` if the active TSF context or focused Win32 Edit/RichEdit control is a
+/// password field or has IME/keyboard input disabled by the host app (e.g., Chromium/UWP
+/// `<input type="password">` sets `GUID_COMPARTMENT_KEYBOARD_DISABLED` or `EMPTYCONTEXT`,
+/// and classic Win32 Edit/RichEdit password boxes set `ES_PASSWORD` / `EM_GETPASSWORDCHAR`).
+fn is_password_or_disabled_context(
+    pic: Option<&ITfContext>,
+    doc_mgr: Option<&ITfDocumentMgr>,
+    tm: Option<&ITfThreadMgr>,
+) -> bool {
+    let owned_ctx: Option<ITfContext> = if pic.is_some() {
+        None
+    } else if let Some(dm) = doc_mgr {
+        unsafe { dm.GetTop() }.ok()
+    } else if let Some(t) = tm {
+        unsafe { t.GetFocus() }
+            .ok()
+            .and_then(|dm| unsafe { dm.GetTop() }.ok())
+    } else {
+        None
+    };
+    let ctx_ref = pic.or(owned_ctx.as_ref());
+
+    if let Some(ctx) = ctx_ref {
+        if let Ok(cm) = ctx.cast::<ITfCompartmentMgr>() {
+            for guid in [
+                &GUID_COMPARTMENT_KEYBOARD_DISABLED,
+                &GUID_COMPARTMENT_EMPTYCONTEXT,
+            ] {
+                if let Ok(comp) = unsafe { cm.GetCompartment(guid) } {
+                    if let Ok(val) = unsafe { comp.GetValue() } {
+                        if i32::try_from(&val).is_ok_and(|v| v != 0) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback for classic Win32 Edit / RichEdit password fields
+    let mut gui = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GetGUIThreadInfo(0, &mut gui) }.is_ok() && !gui.hwndFocus.0.is_null() {
+        let mut cls_buf = [0u16; 64];
+        let len = unsafe { GetClassNameW(gui.hwndFocus, &mut cls_buf) } as usize;
+        if len > 0 {
+            let cls = String::from_utf16_lossy(&cls_buf[..len]);
+            if is_win32_edit_class(&cls) {
+                let style = unsafe { GetWindowLongW(gui.hwndFocus, GWL_STYLE) };
+                if (style & ES_PASSWORD) != 0 {
+                    return true;
+                }
+                let pw_char = unsafe {
+                    SendMessageW(gui.hwndFocus, EM_GETPASSWORDCHAR, WPARAM(0), LPARAM(0))
+                };
+                if pw_char.0 != 0 {
+                    return true;
+                }
+            }
+        }
+    }
+
+    false
+}
+
+fn is_win32_edit_class(class_name: &str) -> bool {
+    class_name.eq_ignore_ascii_case("Edit")
+        || class_name.to_ascii_lowercase().contains("richedit")
+}
+
+/// Opt-in diagnostic trace writer (`%LOCALAPPDATA%\Yelu\tsf_trace.log`).
+/// Disabled by default in production so typed text is NEVER logged to disk and zero
+/// filesystem I/O occurs on the keystroke path. Set `YELU_TSF_TRACE=1` to enable.
 fn trace_log(msg: &str) {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    let enabled = *ENABLED.get_or_init(|| {
+        std::env::var("YELU_TSF_TRACE")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    });
+    if !enabled {
+        return;
+    }
     use std::io::Write;
     let Ok(local) = std::env::var("LOCALAPPDATA") else {
         return;
@@ -1646,6 +2254,17 @@ mod tests {
         assert!(should_eat_key(0x50, Some('P'), 3, false, false, false, false, false));
         assert!(should_eat_key(0x2E, None, 1, false, false, true, false, false));
         assert!(!should_eat_key(0x2E, None, 1, false, false, false, false, false));
+
+        // Extended Chinese punctuation after CJK/ZH-punct vs start-of-line in Chat vs Code
+        assert!(should_eat_key_ctx(0xDC, Some('\\'), 0, false, false, false, false, true, false, false));
+        assert!(should_eat_key_ctx(0xBC, Some('<'), 2, false, false, false, false, false, false, false));
+        assert!(!should_eat_key_ctx(0xBC, Some('<'), 2, false, false, false, false, false, false, true));
+        assert!(!should_eat_key_ctx(0xDE, Some('"'), 2, false, false, false, false, false, true, false));
+        assert!(is_cjk_or_zh_punct('》'));
+        assert!(is_cjk_or_zh_punct('”'));
+        assert!(is_win32_edit_class("Edit"));
+        assert!(is_win32_edit_class("RICHEDIT50W"));
+        assert!(!is_win32_edit_class("Chrome_WidgetWin_1"));
     }
 
     #[test]
