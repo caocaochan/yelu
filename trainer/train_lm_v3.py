@@ -149,11 +149,31 @@ class ImeCausalTransformer(nn.Module):
         return F.linear(x, self.tok_embeddings.weight)
 
 
-def sample_batch(data: np.memmap, batch_size: int, seq_len: int, device: torch.device):
+def sample_batch(
+    data: np.memmap,
+    batch_size: int,
+    seq_len: int,
+    device: torch.device,
+    doc_split_prob: float = 0.0,
+    bos_id: int = 0,
+    app_gen_id: int = 2,
+    app_doc_id: int = 5,
+):
     max_start = len(data) - seq_len - 1
     starts = np.random.randint(0, max_start, size=batch_size)
     x = np.stack([data[s : s + seq_len].astype(np.int64) for s in starts])
     y = np.stack([data[s + 1 : s + seq_len + 1].astype(np.int64) for s in starts])
+    if doc_split_prob > 0.0:
+        # Route a fraction of formal `<APP_GEN>` docs (Zhihu-KOL + fineweb-2) to `<APP_DOC>`
+        # so `<APP_DOC>` learns proper Document-mode conditioning instead of staying untrained!
+        is_gen = (x == app_gen_id)
+        if is_gen.any():
+            # Only flip `<APP_GEN>` tokens immediately following `<BOS>` (or at pos 0)
+            prev_bos = np.zeros_like(is_gen)
+            prev_bos[:, 0] = True
+            prev_bos[:, 1:] = (x[:, :-1] == bos_id)
+            flip = is_gen & prev_bos & (np.random.random(x.shape) < doc_split_prob)
+            x[flip] = app_doc_id
     return torch.from_numpy(x).to(device, non_blocking=True), torch.from_numpy(y).to(device, non_blocking=True)
 
 
@@ -256,6 +276,7 @@ def main() -> None:
     parser.add_argument("--ffn-dim", type=int, default=1024)
     parser.add_argument("--max-seq-len", type=int, default=128)
     parser.add_argument("--zh-loss-weight", type=float, default=1.5)
+    parser.add_argument("--doc-split-prob", type=float, default=0.50, help="Fraction of <APP_GEN> docs routed to <APP_DOC> during training")
     parser.add_argument("--eval-interval", type=int, default=1000)
     args = parser.parse_args()
 
@@ -271,6 +292,17 @@ def main() -> None:
         cfg = ImeModelConfig(**init_ckpt["config"])
         model = ImeCausalTransformer(cfg, bos_id=bos_id).to(device)
         model.load_state_dict(init_ckpt["state_dict"])
+        # If `<APP_DOC>` was never trained in the warm-start checkpoint (norm >> `<APP_GEN>`),
+        # warm-initialize `<APP_DOC>` from `<APP_GEN>` so Document-mode training starts clean!
+        if "<APP_DOC>" in vocab and "<APP_GEN>" in vocab:
+            doc_id = vocab.index("<APP_DOC>")
+            gen_id = vocab.index("<APP_GEN>")
+            with torch.no_grad():
+                doc_n = model.tok_embeddings.weight[doc_id].norm().item()
+                gen_n = model.tok_embeddings.weight[gen_id].norm().item()
+                if doc_n > gen_n * 1.45:
+                    model.tok_embeddings.weight[doc_id].copy_(model.tok_embeddings.weight[gen_id])
+                    print(f"  [warm-init] copied untrained <APP_DOC> (norm={doc_n:.2f}) from <APP_GEN> (norm={gen_n:.2f})", flush=True)
         print(f"Warm-started from `{args.init_from}` (prev val_loss={init_ckpt.get('val_loss', 0):.4f})", flush=True)
     else:
         cfg = ImeModelConfig(
@@ -346,12 +378,12 @@ def main() -> None:
             if distill_data is not None and args.mix_distill_ratio > 0.0:
                 n_distill = max(1, int(args.batch_size * args.mix_distill_ratio))
                 n_real = args.batch_size - n_distill
-                x1, y1 = sample_batch(train_data, n_real, cfg.max_seq_len, device)
-                x2, y2 = sample_batch(distill_data, n_distill, cfg.max_seq_len, device)
+                x1, y1 = sample_batch(train_data, n_real, cfg.max_seq_len, device, args.doc_split_prob)
+                x2, y2 = sample_batch(distill_data, n_distill, cfg.max_seq_len, device, args.doc_split_prob)
                 x = torch.cat([x1, x2], dim=0)
                 y = torch.cat([y1, y2], dim=0)
             else:
-                x, y = sample_batch(train_data, args.batch_size, cfg.max_seq_len, device)
+                x, y = sample_batch(train_data, args.batch_size, cfg.max_seq_len, device, args.doc_split_prob)
             # Mask out `<BOS>` and domain tags from CE target so we never waste capacity predicting doc breaks
             y_ce = y.clone()
             y_ce[y <= 5] = -100

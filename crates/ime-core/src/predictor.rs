@@ -174,12 +174,22 @@ impl ProactivePredictor {
             }
         }
 
-        // Apply personal context scoring and recency repetition penalty so predictions
-        // naturally advance the sentence instead of oscillating in loops.
+        // Apply personal context scoring, recency repetition penalty, and a mild utility penalty
+        // on standalone 1-char function particles so Auto-联想 prioritizes informative multi-char
+        // Chinese continuations (`晚上`, `明天`, `可以`, `问题`) over bare `的`/`是`/`在`/`了`.
         for (w, s) in &mut merged {
             *s += memory.score_candidate(prev2, prev1, w, app) * 0.4;
             if appeared_recently(left_context, w, 6) {
                 *s -= 1.8;
+            }
+            if w.chars().count() == 1
+                && matches!(
+                    w.as_str(),
+                    "的" | "了" | "是" | "在" | "有" | "和" | "也" | "都" | "就" | "不"
+                        | "我" | "你" | "他" | "她" | "要" | "着" | "过" | "吗" | "呢" | "吧"
+                )
+            {
+                *s -= 0.85;
             }
         }
 

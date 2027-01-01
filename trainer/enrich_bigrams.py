@@ -124,7 +124,8 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--dict", type=pathlib.Path, default=root / "data" / "ime_full.imedict")
     parser.add_argument("--shards-dir", type=pathlib.Path, default=root / "data" / "shards_v3")
-    parser.add_argument("--max-trigrams", type=int, default=30_000)
+    parser.add_argument("--max-bigrams", type=int, default=180_000)
+    parser.add_argument("--max-trigrams", type=int, default=60_000)
     args = parser.parse_args()
 
     dict_path = args.dict
@@ -248,8 +249,9 @@ def main():
                 existing_zh_pairs[(py, tok)] = max(old_lp, cal_lp)
     print(f"  Promoted {added_vocab_phrases:,} complete spoken phrases (filtered out {skipped_fragments:,} fragments)")
 
-    # 4. Extract top 100,000 clean Chinese/bilingual conversational bigrams
+    # 4. Extract top N clean Chinese/bilingual conversational bigrams
     bigram_map: dict[tuple[str, str], float] = {(w1, w2): lp for w1, w2, lp in orig_bigrams}
+    max_bg = args.max_bigrams
     added_bg = 0
     added_2char = 0
     for k, cnt in zip(uniq_keys, counts):
@@ -267,7 +269,7 @@ def main():
         c1 = float(unigram_counts[id1]) + 10.0
         lp = max(-8.5, min(-0.15, math.log(float(cnt) / c1)))
 
-        if added_bg < 100_000 and (w1, w2) not in bigram_map:
+        if added_bg < max_bg and (w1, w2) not in bigram_map:
             bigram_map[(w1, w2)] = lp
             added_bg += 1
 
@@ -290,7 +292,7 @@ def main():
                     existing_zh_pairs[(py, phrase)] = phrase_lp
                     added_2char += 1
 
-        if added_bg >= 100_000 and added_2char >= 2_500:
+        if added_bg >= max_bg and added_2char >= 2_500:
             break
 
     # 5. Extract top clean Chinese conversational trigrams (`w1, w2, w3`) so Stage-1 N-gram LM

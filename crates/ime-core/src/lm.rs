@@ -16,6 +16,11 @@ pub trait LanguageModel {
     /// Conditional log-probability `log P(word | prev2, prev1)` for the fast Stage-1 beam search.
     fn score_next(&self, prev2: Option<&str>, prev1: Option<&str>, word: &str) -> f32;
 
+    /// Returns `true` when Stage-2 neural reranking returns calibrated sequence log-probabilities.
+    fn has_neural_rerank(&self) -> bool {
+        false
+    }
+
     /// Optional Stage-2 neural rerank bonus for a complete candidate token sequence.
     fn rerank_sequence(&self, _left_context: &[String], _tokens: &[String]) -> f32 {
         0.0
@@ -272,6 +277,7 @@ struct PrefilledContext {
     seq_ids: Vec<usize>,
     cache: KvCache,
     hidden: Vec<f32>,
+    root_log_z: Option<f32>,
 }
 
 #[derive(Debug, Clone)]
@@ -285,14 +291,43 @@ fn domain_tag_id(model: &Int8NeuralLm, app: AppContext) -> Option<usize> {
     let tag = match app {
         AppContext::Chat => "<APP_CHAT>",
         AppContext::Code => "<APP_CODE>",
-        AppContext::Document => "<APP_DOC>",
+        AppContext::Document => {
+            if model.app_doc_trained {
+                "<APP_DOC>"
+            } else {
+                "<APP_GEN>"
+            }
+        }
         AppContext::General => "<APP_GEN>",
     };
     model.lookup_token(tag)
 }
 
-/// Greedy longest-match tokenizer matching `trainer/prepare_data.py` so multi-char phrases
-/// (e.g. 4-char idioms or committed sentences) never collapse into `<UNK>`.
+/// Merge adjacent pure-CJK lattice tokens into contiguous Chinese spans before greedy
+/// longest-match tokenization so `["我", "想", "吃", "鱼"]` -> `["我想", "吃", "鱼"]`,
+/// matching `jieba` + `SPOKEN_CORE_PHRASES` used during Transformer training!
+fn tokenize_sequence_into_ids(model: &Int8NeuralLm, tokens: &[String], out: &mut Vec<usize>) {
+    let mut cjk_run = String::new();
+    for tok in tokens {
+        if !tok.is_empty() && tok.chars().all(crate::lattice::is_cjk) {
+            cjk_run.push_str(tok);
+        } else {
+            if !cjk_run.is_empty() {
+                tokenize_into_ids(model, &cjk_run, out);
+                cjk_run.clear();
+            }
+            tokenize_into_ids(model, tok, out);
+        }
+    }
+    if !cjk_run.is_empty() {
+        tokenize_into_ids(model, &cjk_run, out);
+    }
+}
+
+/// Exact shortest-path Viterbi DP tokenizer matching `jieba` + `SPOKEN_CORE_PHRASES` used
+/// during Transformer training (`trainer/prepare_data_v3.py`): minimizes token count, prefers
+/// cohesive 3–4 char phrases (`你在哪里` -> `["你", "在哪里"]` instead of greedy `["你在", "哪里"]`),
+/// and breaks ties by descending vocabulary frequency.
 fn tokenize_into_ids(model: &Int8NeuralLm, text: &str, out: &mut Vec<usize>) {
     if text.is_empty() {
         return;
@@ -303,25 +338,51 @@ fn tokenize_into_ids(model: &Int8NeuralLm, text: &str, out: &mut Vec<usize>) {
     }
     let chars: Vec<char> = text.chars().collect();
     if chars.iter().any(|&c| crate::lattice::is_cjk(c)) {
-        let mut i = 0;
         let n = chars.len();
-        while i < n {
-            let mut matched = None;
+        // DP over character positions `0..=n`: `(best_score, prev_pos, tok_id)`.
+        let mut dp: Vec<(f32, usize, usize)> = vec![(f32::NEG_INFINITY, 0, model.unk_id); n + 1];
+        dp[0] = (0.0, 0, 0);
+        let mut span = String::with_capacity(16);
+        for i in 0..n {
+            let base = dp[i].0;
+            if !base.is_finite() {
+                continue;
+            }
             let max_l = (n - i).min(4);
-            for l in (1..=max_l).rev() {
-                let s: String = chars[i..i + l].iter().collect();
-                if let Some(id) = model.lookup_token(&s) {
-                    matched = Some((id, l));
-                    break;
+            let mut matched_any = false;
+            for l in 1..=max_l {
+                span.clear();
+                for &ch in &chars[i..i + l] {
+                    span.push(ch);
+                }
+                if let Some(id) = model.lookup_token(&span) {
+                    matched_any = true;
+                    // Minimize token count (-10 per token), prefer cohesive longer phrases (+0.25 * l^2),
+                    // and break ties by higher training frequency (lower vocab index).
+                    let step = -10.0 + ((l * l) as f32) * 0.25 - (id as f32) * 1e-5;
+                    let cand = base + step;
+                    if cand > dp[i + l].0 {
+                        dp[i + l] = (cand, i, id);
+                    }
                 }
             }
-            if let Some((id, l)) = matched {
-                out.push(id);
-                i += l;
-            } else {
-                out.push(model.unk_id);
-                i += 1;
+            if !matched_any {
+                let cand = base - 25.0;
+                if cand > dp[i + 1].0 {
+                    dp[i + 1] = (cand, i, model.unk_id);
+                }
             }
+        }
+        // Backtrack token IDs in forward order.
+        let mut rev_ids = Vec::with_capacity(n);
+        let mut cur = n;
+        while cur > 0 {
+            let (_, prev, id) = dp[cur];
+            rev_ids.push(id);
+            cur = prev;
+        }
+        for &id in rev_ids.iter().rev() {
+            out.push(id);
         }
         return;
     }
@@ -376,7 +437,7 @@ impl HybridLm {
         cache: &mut KvCache,
         scratch: &mut ForwardScratch,
         update_cache: bool,
-    ) {
+    ) -> Option<f32> {
         let mut lcp = 0usize;
         {
             let pc_guard = self.prefill_cache.borrow();
@@ -388,7 +449,7 @@ impl HybridLm {
                 if lcp == seq_ids.len() && lcp == pc.seq_ids.len() && pc.hidden.len() == scratch.xb.len() {
                     cache.copy_prefix_from(&pc.cache, lcp);
                     scratch.xb.copy_from_slice(&pc.hidden);
-                    return;
+                    return pc.root_log_z;
                 }
                 if lcp > 0 {
                     cache.copy_prefix_from(&pc.cache, lcp);
@@ -408,12 +469,15 @@ impl HybridLm {
                 seq_ids: Vec::with_capacity(seq_ids.len()),
                 cache: KvCache::new(&model.config),
                 hidden: vec![0.0f32; model.config.d_model],
+                root_log_z: None,
             });
             pc.seq_ids.clear();
             pc.seq_ids.extend_from_slice(seq_ids);
             pc.cache.copy_prefix_from(cache, cache.pos);
             pc.hidden.copy_from_slice(&scratch.xb);
+            pc.root_log_z = None;
         }
+        None
     }
 
     fn get_or_compute_hidden_slice(&self, app: AppContext, tokens: &[String]) -> Option<Vec<f32>> {
@@ -430,9 +494,7 @@ impl HybridLm {
             }
         }
         let mut ids = Vec::with_capacity(window.len() * 2);
-        for tok in window {
-            tokenize_into_ids(model, tok, &mut ids);
-        }
+        tokenize_sequence_into_ids(model, window, &mut ids);
         let id_start = ids.len().saturating_sub(24);
         let mut seq_ids = Vec::with_capacity(2 + ids.len() - id_start);
         seq_ids.push(model.bos_id);
@@ -508,6 +570,10 @@ impl LanguageModel for HybridLm {
         self.ngram.score_next(prev2, prev1, word)
     }
 
+    fn has_neural_rerank(&self) -> bool {
+        self.neural.is_some()
+    }
+
     fn rerank_sequence(&self, left_context: &[String], tokens: &[String]) -> f32 {
         let Some(model) = &self.neural else {
             return 0.0;
@@ -575,15 +641,14 @@ impl LanguageModel for HybridLm {
             return Vec::new();
         }
 
-        // Tokenize all candidates first and build a compact prefix trie so we can run a
-        // zero-clone DFS over ONE reusable KvCache + ONE ForwardScratch (rolling `cache.pos`
-        // back in O(1) instead of cloning 8-layer KV caches!).
+        // Tokenize all candidates first (merging adjacent CJK runs so they match `jieba`
+        // training boundaries like `我是`, `我想`, `你的`) and build a compact prefix trie so
+        // we compute exact normalized sequence log-probabilities `sum_t log P(w_t | ctx, w_<t)`
+        // over ONE reusable KvCache + ONE ForwardScratch!
         let max_ctx_ids = model.config.max_seq_len.saturating_sub(16).min(16);
         let mut ctx_ids = Vec::with_capacity(20);
         let start = left_context.len().saturating_sub(12);
-        for tok in &left_context[start..] {
-            tokenize_into_ids(model, tok, &mut ctx_ids);
-        }
+        tokenize_sequence_into_ids(model, &left_context[start..], &mut ctx_ids);
         let ctx_slice = if ctx_ids.len() > max_ctx_ids {
             &ctx_ids[ctx_ids.len() - max_ctx_ids..]
         } else {
@@ -601,19 +666,19 @@ impl LanguageModel for HybridLm {
         let (cache, scratch) = rt_guard.get_or_insert_with(|| {
             (KvCache::new(&model.config), ForwardScratch::new(&model.config))
         });
-        self.prefill_seq_with_prefix_cache(model, &seq_ids, cache, scratch, true);
+        let cached_root_log_z = self.prefill_seq_with_prefix_cache(model, &seq_ids, cache, scratch, true);
         // Keep room in KV cache so DFS never triggers a mid-search left-shift.
         let max_depth = model
             .config
             .max_seq_len
             .saturating_sub(cache.pos + 1)
-            .min(12);
+            .min(16);
 
         struct TrieNode {
             /// `(token_id, child_node_idx)`
             children: Vec<(usize, usize)>,
             /// Candidate indices that terminate right after reaching this node.
-            ends: Vec<(usize, bool /* is_single_token */)>,
+            ends: Vec<usize>,
         }
 
         let mut nodes: Vec<TrieNode> = Vec::with_capacity(candidates.len() * 4 + 1);
@@ -630,14 +695,11 @@ impl LanguageModel for HybridLm {
                 continue;
             }
             tok_buf.clear();
-            for tok in tokens {
-                tokenize_into_ids(model, tok, &mut tok_buf);
-            }
+            tokenize_sequence_into_ids(model, tokens, &mut tok_buf);
             if tok_buf.is_empty() {
                 continue;
             }
             let len = tok_buf.len().min(max_depth);
-            let is_single = len == 1;
             let mut cur = 0usize;
             for &id in &tok_buf[..len] {
                 if let Some(&(_, child_idx)) = nodes[cur].children.iter().find(|&&(tid, _)| tid == id) {
@@ -652,17 +714,36 @@ impl LanguageModel for HybridLm {
                     cur = child_idx;
                 }
             }
-            nodes[cur].ends.push((cand_idx, is_single));
+            nodes[cur].ends.push(cand_idx);
         }
 
-        // Depth-first traversal over the prefix trie using in-place `cache.pos` rollback.
+        // Compute root `logZ` once (or reuse from `prefill_cache`) so incremental keystrokes
+        // never re-project the full vocabulary for the unchanged left context.
+        let root_log_z = if nodes[0].children.is_empty() {
+            0.0
+        } else if let Some(lz) = cached_root_log_z {
+            lz
+        } else {
+            let h_scale = model.quantize_hidden(&scratch.xb, &mut scratch.h_q);
+            let lz = model
+                .tok_embeddings
+                .log_partition_q8(&scratch.h_q, h_scale, &mut scratch.logits);
+            if let Some(ref mut pc) = *self.prefill_cache.borrow_mut() {
+                if pc.seq_ids == seq_ids {
+                    pc.root_log_z = Some(lz);
+                }
+            }
+            lz
+        };
+
+        // Depth-first traversal over the prefix trie using exact normalized log-probabilities
+        // `log P(w_t | h_t) = (h_t . e_{w_t}) - logZ(h_t)` and O(1) `cache.pos` rollback!
         fn dfs(
             model: &Int8NeuralLm,
             nodes: &[TrieNode],
             node_idx: usize,
-            depth: usize,
-            running_total: f32,
-            neural_weight: f32,
+            running_log_p: f32,
+            precomputed_log_z: Option<f32>,
             cache: &mut KvCache,
             scratch: &mut ForwardScratch,
             out: &mut [f32],
@@ -673,51 +754,41 @@ impl LanguageModel for HybridLm {
             }
             // Quantize the current hidden state ONCE for all outgoing children of this node!
             let h_scale = model.quantize_hidden(&scratch.xb, &mut scratch.h_q);
+            let log_z = match precomputed_log_z {
+                Some(lz) => lz,
+                None => model
+                    .tok_embeddings
+                    .log_partition_q8(&scratch.h_q, h_scale, &mut scratch.logits),
+            };
             // Score every child token BEFORE recursing (recursion will overwrite `scratch.xb`/`h_q`).
             let mut child_scores: Vec<(usize, usize, f32)> = Vec::with_capacity(children.len());
             for &(tok_id, child_idx) in children {
-                let raw_logit = if tok_id != model.unk_id {
-                    Some(model.tok_embeddings.dot_row_q8(tok_id, &scratch.h_q, h_scale))
+                let step_lp = if tok_id != model.unk_id {
+                    let raw = model.tok_embeddings.dot_row_q8(tok_id, &scratch.h_q, h_scale);
+                    (raw - log_z).clamp(-16.0, 0.0)
                 } else {
-                    None
+                    -12.5
                 };
-                // Finalize any candidates ending at this child immediately.
-                for &(cand_idx, is_single) in &nodes[child_idx].ends {
-                    if is_single {
-                        out[cand_idx] = match raw_logit {
-                            Some(l) => (l * 0.28).clamp(-3.2, 3.2) * neural_weight,
-                            None => -2.2 * neural_weight,
-                        };
-                    } else {
-                        let step_score = match raw_logit {
-                            Some(l) => (l * 0.26).clamp(-3.2, 3.2),
-                            None => -2.0,
-                        };
-                        let steps = (depth + 1) as f32;
-                        out[cand_idx] = ((running_total + step_score) / steps.sqrt()) * neural_weight;
-                    }
+                let next_lp = running_log_p + step_lp;
+                for &cand_idx in &nodes[child_idx].ends {
+                    out[cand_idx] = next_lp;
                 }
                 if !nodes[child_idx].children.is_empty() {
-                    let step_score = match raw_logit {
-                        Some(l) => (l * 0.26).clamp(-3.2, 3.2),
-                        None => -2.0,
-                    };
-                    child_scores.push((tok_id, child_idx, running_total + step_score));
+                    child_scores.push((tok_id, child_idx, next_lp));
                 }
             }
 
             // Recurse into children that have further tokens using O(1) `cache.pos` rollback!
             let saved_pos = cache.pos;
-            for (tok_id, child_idx, next_total) in child_scores {
+            for (tok_id, child_idx, next_lp) in child_scores {
                 cache.pos = saved_pos;
                 let _ = model.forward_step_with_scratch(tok_id, cache, scratch);
                 dfs(
                     model,
                     nodes,
                     child_idx,
-                    depth + 1,
-                    next_total,
-                    neural_weight,
+                    next_lp,
+                    None,
                     cache,
                     scratch,
                     out,
@@ -730,9 +801,8 @@ impl LanguageModel for HybridLm {
             model,
             &nodes,
             0,
-            0,
             0.0,
-            self.neural_weight,
+            Some(root_log_z),
             cache,
             scratch,
             &mut out,

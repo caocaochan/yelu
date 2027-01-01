@@ -218,6 +218,42 @@ impl QuantMatrix {
         (dot_i8(w, x_q) as f32) * (self.scales[row] * x_scale)
     }
 
+    /// Compute the exact L2 norm of a dequantized row (used to detect untrained special tokens).
+    pub fn row_l2_norm(&self, row: usize) -> f32 {
+        let cols = self.cols;
+        let scale = self.scales[row];
+        let src = &self.data[row * cols..(row + 1) * cols];
+        let sum_sq: f32 = src.iter().map(|&q| (q as f32) * (q as f32)).sum();
+        sum_sq.sqrt() * scale.abs()
+    }
+
+    /// Compute the exact full-vocabulary log-partition `log(sum_v exp(W_v . x))` using AVX2 SIMD
+    /// and a reusable `logits_buf` (zero heap allocations after first call!).
+    pub fn log_partition_q8(&self, x_q: &[i8], x_scale: f32, logits_buf: &mut Vec<f32>) -> f32 {
+        if logits_buf.len() != self.rows {
+            logits_buf.resize(self.rows, 0.0);
+        }
+        self.matvec_q8(x_q, x_scale, logits_buf);
+        let mut max_l = f32::NEG_INFINITY;
+        for &l in logits_buf.iter() {
+            if l > max_l {
+                max_l = l;
+            }
+        }
+        if !max_l.is_finite() {
+            return 0.0;
+        }
+        let mut sum_exp = 0.0f32;
+        for &l in logits_buf.iter() {
+            let diff = l - max_l;
+            // exp(-18) < 1.5e-8; skipping tiny tail values avoids ~95% of exp() calls with <1e-5 error!
+            if diff > -18.0 {
+                sum_exp += diff.exp();
+            }
+        }
+        max_l + sum_exp.max(1e-12).ln()
+    }
+
     fn write_to<W: Write>(&self, w: &mut W) -> io::Result<()> {
         w.write_all(&(self.rows as u32).to_le_bytes())?;
         w.write_all(&(self.cols as u32).to_le_bytes())?;
@@ -455,6 +491,7 @@ pub struct ForwardScratch {
     pub ffn_q: Vec<i8>,
     pub scores: Vec<f32>,
     pub h_q: Vec<i8>,
+    pub logits: Vec<f32>,
 }
 
 impl ForwardScratch {
@@ -476,6 +513,7 @@ impl ForwardScratch {
             ffn_q: vec![0i8; ffn_dim],
             scores: vec![0.0f32; cfg.max_seq_len],
             h_q: vec![0i8; d],
+            logits: vec![0.0f32; cfg.vocab_size],
         }
     }
 }
@@ -501,6 +539,9 @@ pub struct Int8NeuralLm {
     /// Precomputed vocabulary indices for fast top-K prediction (avoids per-call UTF-8 scanning).
     valid_token_ids: Vec<usize>,
     chinese_token_ids: Vec<usize>,
+    /// `true` if `<APP_DOC>` was actually trained (embedding norm matches `<APP_GEN>`);
+    /// when `false`, `HybridLm` falls back to `<APP_GEN>` so untrained weights never poison Document mode!
+    pub app_doc_trained: bool,
 }
 
 impl Int8NeuralLm {
@@ -578,6 +619,17 @@ impl Int8NeuralLm {
             }
         }
 
+        let app_doc_trained = match (token_to_id.get("<APP_DOC>"), token_to_id.get("<APP_GEN>")) {
+            (Some(&doc_id), Some(&gen_id)) => {
+                let doc_norm = tok_embeddings.row_l2_norm(doc_id);
+                let gen_norm = tok_embeddings.row_l2_norm(gen_id).max(1e-4);
+                // Untrained embeddings remain near init norm (~1.9x trained special tokens);
+                // once `<APP_DOC>` is trained, its norm closely matches `<APP_GEN>` (~0.7x..1.4x).
+                doc_norm <= gen_norm * 1.45 && doc_norm >= gen_norm * 0.55
+            }
+            _ => false,
+        };
+
         Self {
             config,
             vocab,
@@ -591,6 +643,7 @@ impl Int8NeuralLm {
             rope_sin,
             valid_token_ids,
             chinese_token_ids,
+            app_doc_trained,
         }
     }
 

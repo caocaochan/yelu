@@ -26,11 +26,30 @@ fn main() {
 
     let dict_path = flag_value(&args, "--dict").map(PathBuf::from);
     let model_path = flag_value(&args, "--model").map(PathBuf::from);
+    let eval_path = flag_value(&args, "--eval").map(PathBuf::from);
+    let show_errors = flag_value(&args, "--show-errors")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(0);
     let strict = args.iter().any(|a| a == "--strict");
     let json_out = args.iter().any(|a| a == "--json");
     let min_top1 = flag_value(&args, "--min-top1")
         .and_then(|s| s.parse::<f64>().ok())
         .unwrap_or(80.0);
+
+    if let Some(eval_p) = eval_path.as_deref() {
+        let ok = run_tsv_eval(
+            dict_path.as_deref(),
+            model_path.as_deref(),
+            eval_p,
+            json_out,
+            min_top1,
+            show_errors,
+        );
+        if strict && !ok {
+            std::process::exit(1);
+        }
+        return;
+    }
 
     if args.iter().any(|a| a == "--bench" || a == "-b") {
         let ok = run_benchmarks(dict_path.as_deref(), model_path.as_deref(), json_out, min_top1);
@@ -508,6 +527,188 @@ fn run_benchmarks(
     }
 
     top1_pct >= min_top1_pct
+}
+
+fn char_accuracy(expected: &str, got: &str) -> (usize, usize) {
+    let e: Vec<char> = expected.chars().collect();
+    let g: Vec<char> = got.chars().collect();
+    if e.is_empty() {
+        return (0, 0);
+    }
+    // Simple LCS-based character accuracy so insertions/deletions don't shift every remaining char.
+    let m = e.len();
+    let n = g.len();
+    let mut dp = vec![vec![0usize; n + 1]; m + 1];
+    for i in 1..=m {
+        for j in 1..=n {
+            dp[i][j] = if e[i - 1].to_ascii_lowercase() == g[j - 1].to_ascii_lowercase() {
+                dp[i - 1][j - 1] + 1
+            } else {
+                dp[i - 1][j].max(dp[i][j - 1])
+            };
+        }
+    }
+    (dp[m][n], m)
+}
+
+fn run_tsv_eval(
+    dict_path: Option<&std::path::Path>,
+    model_path: Option<&std::path::Path>,
+    eval_path: &std::path::Path,
+    json_out: bool,
+    min_top1_pct: f64,
+    show_errors: usize,
+) -> bool {
+    use std::collections::BTreeMap;
+
+    let mut engine = load_engine(dict_path, model_path);
+    let content = std::fs::read_to_string(eval_path).expect("failed to read --eval TSV");
+
+    #[derive(Default)]
+    struct CatStat {
+        total: usize,
+        top1: usize,
+        top5: usize,
+        char_ok: usize,
+        char_tot: usize,
+    }
+
+    let mut cats: BTreeMap<String, CatStat> = BTreeMap::new();
+    let mut latencies_us: Vec<f64> = Vec::new();
+    let mut errors: Vec<(String, String, String, String)> = Vec::new();
+
+    for (line_no, line) in content.lines().enumerate() {
+        if line_no == 0 && line.starts_with("category\t") {
+            continue;
+        }
+        let parts: Vec<&str> = line.split('\t').collect();
+        if parts.len() < 5 {
+            continue;
+        }
+        let cat = parts[0];
+        let app = AppContext::from_str_tag(parts[1]);
+        let ctx: Vec<String> = if parts[2].is_empty() {
+            Vec::new()
+        } else {
+            parts[2].split('|').map(|s| s.to_string()).collect()
+        };
+        let pinyin = parts[3];
+        let expected = parts[4];
+
+        engine.set_app_context(app, false);
+        let t0 = Instant::now();
+        let cands = engine.decode_stateless(pinyin, &ctx);
+        latencies_us.push(t0.elapsed().as_micros() as f64);
+
+        let got1 = cands.first().map(|c| c.text.as_str()).unwrap_or("");
+        let hit1 = got1.eq_ignore_ascii_case(expected);
+        let hit5 = cands
+            .iter()
+            .take(5)
+            .any(|c| c.text.eq_ignore_ascii_case(expected));
+        let (c_ok, c_tot) = char_accuracy(expected, got1);
+
+        let st = cats.entry(cat.to_string()).or_default();
+        st.total += 1;
+        if hit1 {
+            st.top1 += 1;
+        } else if errors.len() < show_errors {
+            let top3: Vec<&str> = cands.iter().take(3).map(|c| c.text.as_str()).collect();
+            errors.push((
+                cat.to_string(),
+                pinyin.to_string(),
+                expected.to_string(),
+                top3.join(" | "),
+            ));
+        }
+        if hit5 {
+            st.top5 += 1;
+        }
+        st.char_ok += c_ok;
+        st.char_tot += c_tot;
+    }
+
+    let mut tot = 0usize;
+    let mut tot_top1 = 0usize;
+    let mut tot_top5 = 0usize;
+    let mut tot_cok = 0usize;
+    let mut tot_ctot = 0usize;
+    let mut val_tot = 0usize;
+    let mut val_top1 = 0usize;
+    let mut val_top5 = 0usize;
+    let mut val_cok = 0usize;
+    let mut val_ctot = 0usize;
+    let mut diag_tot = 0usize;
+    let mut diag_top1 = 0usize;
+    let mut diag_top5 = 0usize;
+
+    println!("\n=== Held-Out Pinyin-to-Hanzi Evaluation (`{}`) ===", eval_path.display());
+    for (cat, st) in &cats {
+        let p1 = (st.top1 as f64 / st.total.max(1) as f64) * 100.0;
+        let p5 = (st.top5 as f64 / st.total.max(1) as f64) * 100.0;
+        let ca = (st.char_ok as f64 / st.char_tot.max(1) as f64) * 100.0;
+        println!(
+            "  [{cat:10}] Top-1 = {:4}/{:4} ({:5.1}%) | Top-5 = {:4}/{:4} ({:5.1}%) | CharAcc = {:5.1}%",
+            st.top1, st.total, p1, st.top5, st.total, p5, ca
+        );
+        tot += st.total;
+        tot_top1 += st.top1;
+        tot_top5 += st.top5;
+        tot_cok += st.char_ok;
+        tot_ctot += st.char_tot;
+        if cat.starts_with("Val-") {
+            val_tot += st.total;
+            val_top1 += st.top1;
+            val_top5 += st.top5;
+            val_cok += st.char_ok;
+            val_ctot += st.char_tot;
+        } else {
+            diag_tot += st.total;
+            diag_top1 += st.top1;
+            diag_top5 += st.top5;
+        }
+    }
+
+    latencies_us.sort_by(|a, b| a.total_cmp(b));
+    let p50_ms = latencies_us.get(latencies_us.len() / 2).copied().unwrap_or(0.0) / 1000.0;
+    let p95_ms = latencies_us
+        .get((latencies_us.len() * 95) / 100)
+        .copied()
+        .unwrap_or(0.0)
+        / 1000.0;
+    let all_p1 = (tot_top1 as f64 / tot.max(1) as f64) * 100.0;
+    let all_p5 = (tot_top5 as f64 / tot.max(1) as f64) * 100.0;
+    let all_ca = (tot_cok as f64 / tot_ctot.max(1) as f64) * 100.0;
+    let val_p1 = (val_top1 as f64 / val_tot.max(1) as f64) * 100.0;
+    let val_p5 = (val_top5 as f64 / val_tot.max(1) as f64) * 100.0;
+    let val_ca = (val_cok as f64 / val_ctot.max(1) as f64) * 100.0;
+    let diag_p1 = (diag_top1 as f64 / diag_tot.max(1) as f64) * 100.0;
+    let diag_p5 = (diag_top5 as f64 / diag_tot.max(1) as f64) * 100.0;
+
+    println!(
+        "\n  Held-Out Val ({val_tot}): Top-1 = {val_top1}/{val_tot} ({val_p1:.1}%) | Top-5 = {val_top5}/{val_tot} ({val_p5:.1}%) | CharAcc = {val_ca:.1}%"
+    );
+    println!(
+        "  Diagnostics  ({diag_tot}): Top-1 = {diag_top1}/{diag_tot} ({diag_p1:.1}%) | Top-5 = {diag_top5}/{diag_tot} ({diag_p5:.1}%)"
+    );
+    println!(
+        "  OVERALL      ({tot}): Top-1 = {tot_top1}/{tot} ({all_p1:.1}%) | Top-5 = {tot_top5}/{tot} ({all_p5:.1}%) | CharAcc = {all_ca:.1}% | Latency P50={p50_ms:.2}ms P95={p95_ms:.2}ms"
+    );
+
+    if !errors.is_empty() {
+        println!("\n--- Sample Errors (first {}) ---", errors.len());
+        for (cat, py, exp, got) in &errors {
+            println!("  [{cat:10}] {py:26} exp={exp:16} got=[{got}]");
+        }
+    }
+
+    if json_out {
+        println!(
+            "\n{{\"total\":{tot},\"top1_pct\":{all_p1:.2},\"top5_pct\":{all_p5:.2},\"char_acc_pct\":{all_ca:.2},\"val_top1_pct\":{val_p1:.2},\"val_top5_pct\":{val_p5:.2},\"val_char_acc_pct\":{val_ca:.2},\"diag_top1_pct\":{diag_p1:.2},\"p50_ms\":{p50_ms:.3},\"p95_ms\":{p95_ms:.3}}}"
+        );
+    }
+
+    all_p1 >= min_top1_pct
 }
 
 fn run_interactive_playground(

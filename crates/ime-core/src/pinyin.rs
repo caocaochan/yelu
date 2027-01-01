@@ -283,7 +283,7 @@ pub fn build_syllable_dag(input: &str) -> Vec<Vec<SyllableEdge>> {
             continue;
         }
 
-        let max_len = (n - i).min(6);
+        let max_len = (n - i).min(7);
         let mut found_exact = false;
 
         for len in (1..=max_len).rev() {
@@ -297,7 +297,7 @@ pub fn build_syllable_dag(input: &str) -> Vec<Vec<SyllableEdge>> {
                 end += 1;
             }
 
-            if is_valid_syllable(slice) {
+            if len <= 6 && is_valid_syllable(slice) {
                 found_exact = true;
                 // Penalize splitting a valid syllable via an un-apostrophized bare 1-letter vowel
                 // (`bao` -> `ba` + `o` = `吧哦`, `duo` -> `du` + `o` = `都哦`, `hua` -> `hu` + `a` = `胡啊`).
@@ -317,7 +317,45 @@ pub fn build_syllable_dag(input: &str) -> Vec<Vec<SyllableEdge>> {
                     kind: SyllableKind::Exact,
                     cost: if bare_vowel_split { -2.8 } else { 0.0 },
                 });
-            } else if i + len == n && is_valid_syllable_prefix(slice) {
+                // Omitted medial `i`/`u` recovery on short multi-syllable words (e.g. `jintan` ->
+                // `jin'tian` (`今天`), `huan` from `han`), strictly guarded to `n <= 8` and before
+                // `a`/`e`/`o` so long clean sentences (`zaitijian...` -> never `tuijian`) have zero
+                // false-positive typo triggers!
+                if (5..=8).contains(&n) && len >= 2 && len <= 4 {
+                    let sbytes = slice.as_bytes();
+                    let split_at = if slice.starts_with("zh") || slice.starts_with("ch") || slice.starts_with("sh") {
+                        2
+                    } else if is_initial(&slice[..1]) {
+                        1
+                    } else {
+                        0
+                    };
+                    if split_at > 0
+                        && split_at < len
+                        && matches!(sbytes[split_at], b'a' | b'e' | b'o')
+                    {
+                        for &med in &[b'i', b'u'] {
+                            let mut ins = [0u8; 6];
+                            ins[..split_at].copy_from_slice(&sbytes[..split_at]);
+                            ins[split_at] = med;
+                            ins[split_at + 1..len + 1].copy_from_slice(&sbytes[split_at..len]);
+                            if let Ok(cand) = std::str::from_utf8(&ins[..len + 1]) {
+                                if is_valid_syllable(cand)
+                                    && !adj[i].iter().any(|e| e.end == end && e.text == cand)
+                                {
+                                    adj[i].push(SyllableEdge {
+                                        start: i,
+                                        end,
+                                        text: cand.to_string(),
+                                        kind: SyllableKind::TypoCorrection,
+                                        cost: -3.55,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if len <= 6 && i + len == n && is_valid_syllable_prefix(slice) {
                 let cost = if len == 1 { -1.6 } else { -0.8 };
                 adj[i].push(SyllableEdge {
                     start: i,
@@ -327,13 +365,41 @@ pub fn build_syllable_dag(input: &str) -> Vec<Vec<SyllableEdge>> {
                     cost,
                 });
             } else if len >= 2 {
+                let mut added_typo = 0usize;
+                let mut buf = [0u8; 7];
+                buf[..len].copy_from_slice(slice.as_bytes());
+
+                // 0) Double-tap / repeated-letter deduplication (`woo`->`wo`, `haoo`->`hao`, `yyi`->`yi`):
+                // Mandarin Pinyin never has identical consecutive letters inside a single syllable!
+                if len >= 2 {
+                    for k in 0..(len - 1) {
+                        if buf[k] == buf[k + 1] {
+                            let mut dedup = [0u8; 6];
+                            dedup[..k].copy_from_slice(&buf[..k]);
+                            dedup[k..len - 1].copy_from_slice(&buf[k + 1..len]);
+                            if let Ok(cand) = std::str::from_utf8(&dedup[..len - 1]) {
+                                if is_valid_syllable(cand)
+                                    && !adj[i].iter().any(|e| e.end == end && e.text == cand)
+                                {
+                                    adj[i].push(SyllableEdge {
+                                        start: i,
+                                        end,
+                                        text: cand.to_string(),
+                                        kind: SyllableKind::TypoCorrection,
+                                        cost: -2.25,
+                                    });
+                                    added_typo += 1;
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+
                 // 1) Adjacent-letter transposition typo correction (`mne`->`men`, `em`->`me`, `tina`->`tian`, `itan`->`tian`)
                 // Guard against hijacking standalone 2-letter zero-initial jianpin (`am`->`按摩`, `el`->`饿了`, `em`->`噩梦`):
                 // only run 2-letter transposition when embedded inside a longer word (`n >= 4 && i > 0`).
-                let mut added_typo = 0usize;
-                let mut buf = [0u8; 6];
-                buf[..len].copy_from_slice(slice.as_bytes());
-                let allow_transpose = len >= 3 || (n >= 4 && i > 0);
+                let allow_transpose = (len >= 3 && len <= 6) || (len == 2 && n >= 4 && i > 0);
                 if allow_transpose {
                     for k in 0..(len - 1) {
                         if buf[k] == buf[k + 1] {
@@ -358,6 +424,41 @@ pub fn build_syllable_dag(input: &str) -> Vec<Vec<SyllableEdge>> {
                             }
                         }
                         buf.swap(k, k + 1);
+                    }
+                }
+
+                // 1b) Missing-vowel omission recovery on invalid consonant clusters (`shn`->`shen` in `shnme`):
+                // Guard `len >= 3` so 2-letter jianpin (`wm`, `sm`, `nh`, `zn`) is never hijacked.
+                if added_typo == 0 && len >= 3 && len <= 5 {
+                    let mut om_added = 0usize;
+                    for pos in 1..=len {
+                        for &v in b"aeiou" {
+                            let mut ins = [0u8; 6];
+                            ins[..pos].copy_from_slice(&buf[..pos]);
+                            ins[pos] = v;
+                            ins[pos + 1..len + 1].copy_from_slice(&buf[pos..len]);
+                            if let Ok(cand) = std::str::from_utf8(&ins[..len + 1]) {
+                                if is_valid_syllable(cand)
+                                    && !adj[i].iter().any(|e| e.end == end && e.text == cand)
+                                {
+                                    adj[i].push(SyllableEdge {
+                                        start: i,
+                                        end,
+                                        text: cand.to_string(),
+                                        kind: SyllableKind::TypoCorrection,
+                                        cost: -2.65,
+                                    });
+                                    added_typo += 1;
+                                    om_added += 1;
+                                    if om_added >= 2 {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if om_added >= 2 {
+                            break;
+                        }
                     }
                 }
 
@@ -559,7 +660,12 @@ pub fn looks_strongly_english_or_code(raw: &str) -> bool {
         for &pat in STRICT_NON_PINYIN {
             if lower.contains(pat) {
                 if pat == "io"
-                    && (lower.contains("jiong") || lower.contains("qiong") || lower.contains("xiong"))
+                    && (lower.contains("jiong")
+                        || lower.contains("qiong")
+                        || lower.contains("xiong")
+                        || lower.contains("aiou")
+                        || lower.contains("eiou")
+                        || lower.contains("iou"))
                 {
                     continue;
                 }

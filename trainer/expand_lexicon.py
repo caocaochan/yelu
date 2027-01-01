@@ -17,12 +17,15 @@ Simplified Chinese words using:
 from __future__ import annotations
 
 import argparse
+from collections import Counter, defaultdict
 import json
 import math
 import pathlib
 import re
 import sys
 import zipfile
+
+import numpy as np
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
 from download_lexicons import parse_phrase_pinyin, parse_single_char_pinyin
@@ -166,6 +169,12 @@ def main() -> None:
         default=None,
         help="Optional folder containing BilibiliSmall.zip & Webnovel.zip",
     )
+    parser.add_argument(
+        "--shards-dir",
+        type=pathlib.Path,
+        default=pathlib.Path("data/shards_v3"),
+        help="Optional corpus shard directory for empirical single-char polyphone reading shares",
+    )
     args = parser.parse_args()
 
     dict_path = pathlib.Path("data/ime_full.imedict")
@@ -241,13 +250,126 @@ def main() -> None:
         pys = resolve_pinyins(w)
         return pys[0] if pys else None
 
-    # 1. Calibrate existing multi-char entries using the 4-corpus rank ensemble!
+    # 1. Calibrate existing multi-char entries AND fix single-char polyphone reading priors!
+    # First compute empirical (char, reading) frequency shares across multi-char words
+    # weighted by our 4-corpus Zipf ranks + optional shards_v3/train.bin counts so rare/archaic
+    # secondary readings (`她=chi`, `会=kuai`, `说=shui`, `也=yi`, `给=ji`, `或=yu`, `从=zong`,
+    # `能=nai`, `那=nai`, `至=die`, `见=xian`) NEVER pollute Top-5 of another syllable!
+    corpus_char_counts: Counter[str] = Counter()
+    corpus_word_counts: Counter[str] = Counter()
+    if args.shards_dir and (args.shards_dir / "train.bin").exists() and (args.shards_dir / "vocab.json").exists():
+        v_list = json.loads((args.shards_dir / "vocab.json").read_text(encoding="utf-8"))
+        t_arr = np.fromfile(args.shards_dir / "train.bin", dtype=np.uint16)
+        bc = np.bincount(t_arr, minlength=len(v_list))
+        for tid, tok in enumerate(v_list):
+            if tid < 6 or not tok or not SIMP_CJK_RE.match(tok):
+                continue
+            c = int(bc[tid])
+            if c <= 0:
+                continue
+            if len(tok) >= 2:
+                corpus_word_counts[tok] += c
+            for ch in tok:
+                corpus_char_counts[ch] += c
+        print(f"Loaded shards_v3 empirical counts: {len(corpus_char_counts):,} chars, {len(corpus_word_counts):,} words")
+
+    # Gather reading votes for every character across ALL verified multi-char words
+    char_reading_votes: dict[str, Counter[str]] = defaultdict(Counter)
+    # Seed from multi-char entries in base dict + cedict + phrase_pys weighted by real frequency
+    all_word_pys: dict[str, list[str]] = defaultdict(list)
+    for w, pys in cedict_pys.items():
+        for py in pys:
+            if py not in all_word_pys[w]:
+                all_word_pys[w].append(py)
+    for w, py in phrase_pys.items():
+        k = "'".join(py.split())
+        if k not in all_word_pys[w]:
+            all_word_pys[w].append(k)
+    for py, w, _lp in zh:
+        if len(w) >= 2 and "'" in py and SIMP_CJK_RE.match(w):
+            if py not in all_word_pys[w]:
+                all_word_pys[w].append(py)
+
+    for w, pys in all_word_pys.items():
+        if not SIMP_CJK_RE.match(w):
+            continue
+        rank_lp = rank_to_log_prob(
+            subtlex_ranks.get(w), blcu_ranks.get(w), bili_ranks.get(w), novel_ranks.get(w)
+        )
+        c_cnt = corpus_word_counts.get(w, 0)
+        # Convert corpus count & Zipf rank into a clean positive occurrence weight
+        w_weight = float(c_cnt)
+        if rank_lp is not None:
+            w_weight += math.exp(rank_lp + 11.5)
+        if w_weight <= 0.0:
+            w_weight = float(max(1, jieba_freqs.get(w, 1))) * 0.05
+        # Split weight across valid polyphone readings of the word (primary reading favored)
+        for r_idx, py in enumerate(pys):
+            syls = py.split("'")
+            if len(syls) != len(w):
+                continue
+            share_w = w_weight * (0.80 if r_idx == 0 else 0.20 / max(1, len(pys) - 1))
+            for ch, s in zip(w, syls):
+                char_reading_votes[ch][s] += share_w
+
+    # Curated standalone-function-word reading overrides (for high-freq chars that appear
+    # overwhelmingly standalone as particles/pronouns where compounds alone might skew them)
+    STANDALONE_PRIMARY_BOOST: dict[tuple[str, str], float] = {
+        ("的", "de"): 1e9, ("了", "le"): 1e9, ("得", "de"): 5e7, ("地", "de"): 2e7,
+        ("着", "zhe"): 5e7, ("还", "hai"): 5e7, ("都", "dou"): 5e7, ("为", "wei"): 5e7,
+        ("会", "hui"): 1e9, ("说", "shuo"): 1e9, ("她", "ta"): 1e9, ("他", "ta"): 1e9,
+        ("它", "ta"): 1e9, ("也", "ye"): 1e9, ("给", "gei"): 1e9, ("或", "huo"): 1e9,
+        ("从", "cong"): 1e9, ("能", "neng"): 1e9, ("那", "na"): 1e9, ("这", "zhe"): 1e9,
+        ("只", "zhi"): 5e7, ("就", "jiu"): 1e9, ("在", "zai"): 1e9, ("才", "cai"): 1e9,
+        ("见", "jian"): 5e7, ("至", "zhi"): 5e7, ("干", "gan"): 5e7, ("发", "fa"): 5e7,
+        ("听", "ting"): 1e9, ("吃", "chi"): 1e9, ("快", "kuai"): 5e7, ("块", "kuai"): 2e7,
+        ("鱼", "yu"): 2e7, ("雨", "yu"): 2e7, ("甜", "tian"): 2e7, ("水", "shui"): 5e7,
+        ("睡", "shui"): 3e7, ("取", "qu"): 2e7, ("钱", "qian"): 5e7,
+    }
+    for (ch, s), boost in STANDALONE_PRIMARY_BOOST.items():
+        char_reading_votes[ch][s] += boost
+
+    # Compute calibrated total single-char log_prob from shards_v3 empirical character counts
+    total_c_toks = float(sum(corpus_char_counts.values())) or 1.0
+    char_total_lp: dict[str, float] = {}
+    for ch, cnt in corpus_char_counts.items():
+        # Map character frequency to [-9.5, -0.5] matching existing unigram scale
+        p = cnt / total_c_toks
+        char_total_lp[ch] = round(max(-9.5, min(-0.5, 0.72 * math.log(max(p, 1e-9)) + 1.85)), 4)
+
     recalibrated = 0
+    poly_demoted = 0
     new_zh: list[tuple[str, str, float]] = []
     existing_words: set[str] = set()
     existing_pairs: set[tuple[str, str]] = set()
     for py, w, lp in zh:
-        if 2 <= len(w) <= 4:
+        if len(w) == 1 and "'" not in py:
+            votes = char_reading_votes.get(w)
+            base_char_lp = char_total_lp.get(w, lp)
+            if votes:
+                total_v = sum(votes.values())
+                v_py = votes.get(py, 0.0)
+                share = v_py / total_v if total_v > 0 else 0.0
+                if share >= 0.025:
+                    # Genuine primary or major modern polyphone reading
+                    cal = round(max(-11.5, min(-0.5, base_char_lp + math.log(share))), 4)
+                    # Blend gently with existing base_lp for primary reading; trust share directly for secondary
+                    if share >= 0.55:
+                        lp = round(0.35 * lp + 0.65 * cal, 4)
+                    else:
+                        lp = min(lp, cal)
+                    recalibrated += 1
+                else:
+                    # Archaic / dialect / ultra-rare secondary reading: demote cleanly below common chars!
+                    target_pen = max(-11.8, base_char_lp + math.log(max(share, 1e-4)) - 2.5)
+                    if target_pen < lp - 0.5:
+                        lp = round(min(target_pen, -7.2), 4)
+                        poly_demoted += 1
+            elif w in char_total_lp:
+                # Single-reading char present in corpus: calibrate cleanly
+                lp = round(0.40 * lp + 0.60 * base_char_lp, 4)
+                recalibrated += 1
+        elif 2 <= len(w) <= 4:
             rank_lp = rank_to_log_prob(
                 subtlex_ranks.get(w),
                 blcu_ranks.get(w),
@@ -262,6 +384,7 @@ def main() -> None:
         existing_words.add(w)
         existing_pairs.add((py, w))
     zh = new_zh
+    print(f"  Single-char polyphone audit: demoted {poly_demoted:,} archaic/secondary readings!")
 
     added_freq_corpus = 0
     added_cedict = 0
@@ -316,15 +439,16 @@ def main() -> None:
             added_freq_corpus += 1
 
     # 3. Remaining CC-CEDICT human-edited words (calibrated cleanly below ranked corpus words)
-    for w, py in cedict_pys.items():
+    for w, pys in cedict_pys.items():
         if w in existing_words or is_spam(w):
             continue
         tf = thuocl_freqs.get(w, 0)
         jf = jieba_freqs.get(w, 0)
         signal = max(jf * 2, tf)
         lp = round(max(-10.8, min(-9.4, -10.8 + 0.14 * math.log1p(signal))), 4) if signal > 0 else -10.5
-        if try_add(w, py, lp):
-            added_cedict += 1
+        for alt_idx, py in enumerate(pys):
+            if try_add(w, py, round(lp - 0.15 * alt_idx, 4)):
+                added_cedict += 1
 
     # 4. Remaining THUOCL domain words (food, IT, chengyu, places, medical, animals, finance, cars, law)
     for w, tf in thuocl_freqs.items():

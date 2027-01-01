@@ -131,11 +131,11 @@ impl PinyinLexicon {
             }
         }
         for (key, vec) in &mut self.abbrev {
-            let cap = if key.contains('\'') { 24 } else { 10 };
+            let cap = if key.contains('\'') { 36 } else { 12 };
             dedup_sort_truncate_abbrev(vec, cap);
         }
         for (key, vec) in &mut self.first_char_abbrev {
-            let cap = if key.len() >= 2 { 24 } else { 10 };
+            let cap = if key.len() >= 2 { 36 } else { 12 };
             dedup_sort_truncate_abbrev(vec, cap);
         }
 
@@ -214,7 +214,7 @@ impl PinyinLexicon {
                     log_prob,
                     pinyin: py_box.clone(),
                 },
-                24,
+                36,
             );
 
             let first_key: String = syls
@@ -229,7 +229,7 @@ impl PinyinLexicon {
                         log_prob,
                         pinyin: py_box,
                     },
-                    24,
+                    36,
                 );
             }
         } else if syls.len() == 1 && log_prob > -6.5 {

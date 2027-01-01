@@ -10,7 +10,7 @@
 #define MyAppName "Yelu"
 #define MyAppDisplayName "夜录 (Yelu)"
 #ifndef MyAppVersion
-  #define MyAppVersion "0.10.0"
+  #define MyAppVersion "0.11.0"
 #endif
 #define MyAppPublisher "Yelu"
 

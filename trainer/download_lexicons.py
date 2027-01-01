@@ -204,11 +204,40 @@ def main() -> None:
 
     zh_entries: dict[tuple[str, str], int] = {}
 
-    # 1. Include common single characters (keeping all polyphone readings with decaying weight)
+    # 1. Include common single characters with empirically-weighted polyphone readings!
+    # Compute each character's actual reading share across all frequency-weighted multi-char
+    # words so rare/archaic secondary readings (`她=chi`, `会=kuai`, `说=shui`, `也=yi`,
+    # `给=ji`, `或=yu`) NEVER inherit a fraction of the primary reading's massive frequency!
+    from collections import Counter, defaultdict
+
+    reading_votes: dict[str, Counter] = defaultdict(Counter)
+    for word, freq in freqs.items():
+        if len(word) < 2:
+            continue
+        if word in phrase_pys:
+            syls = phrase_pys[word].split()
+        else:
+            syls = [char_pys[c][0] for c in word if c in char_pys]
+        if len(syls) == len(word):
+            for ch, s in zip(word, syls):
+                reading_votes[ch][s] += max(1, freq)
+
     for ch, pys in char_pys.items():
         base_f = freqs.get(ch, 5)
+        votes = reading_votes.get(ch)
+        total_v = sum(votes.values()) if votes else 0
         for idx, py in enumerate(pys):
-            w_f = max(1, int(base_f / (1 + idx * 3)))
+            if total_v > 0:
+                share = votes.get(py, 0) / total_v
+                if share >= 0.02:
+                    w_f = max(1, int(base_f * share))
+                elif idx == 0 and votes.get(py, 0) == 0 and base_f >= 50:
+                    w_f = max(1, int(base_f * 0.25))
+                else:
+                    # Archaic / dialect secondary reading: keep searchable, never pollute Top-5!
+                    w_f = max(1, min(5, int(base_f * share)))
+            else:
+                w_f = base_f if idx == 0 else max(1, min(5, base_f // (20 * (idx + 1))))
             zh_entries[(ch, py)] = max(zh_entries.get((ch, py), 0), w_f)
 
     # 2. Frequency-weighted multi-character Simplified Chinese words
