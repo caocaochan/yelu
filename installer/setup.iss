@@ -85,9 +85,9 @@ Name: "{group}\Uninstall 夜录 (Yelu)"; Filename: "{uninstallexe}"; IconFilenam
 [Run]
 ; Ensure ALL APPLICATION PACKAGES (UWP / Windows Search / Store apps) have Read+Execute on install dir
 Filename: "icacls.exe"; Parameters: """{app}"" /grant ""*S-1-15-2-1:(OI)(CI)RX"" /T /Q"; Flags: runhidden waituntilterminated
-; Register 64-bit (+ 32-bit if present) TSF COM server in HKLM (empty icon lets Windows display native text/中 cleanly)
-Filename: "{app}\ime-reg.exe"; Parameters: "install --dll64 ""{app}\ime_tsf_x64.dll"""; Check: not HasX86Dll; Flags: runhidden waituntilterminated
-Filename: "{app}\ime-reg.exe"; Parameters: "install --dll64 ""{app}\ime_tsf_x64.dll"" --dll32 ""{app}\ime_tsf_x86.dll"""; Check: HasX86Dll; Flags: runhidden waituntilterminated
+; Register 64-bit (+ 32-bit if present) TSF COM server in HKLM with our Crescent Keycap icon (replaces generic 简体 in taskbar & Win+Space!)
+Filename: "{app}\ime-reg.exe"; Parameters: "install --dll64 ""{app}\ime_tsf_x64.dll"" --icon ""{app}\icon.ico"""; Check: not HasX86Dll; Flags: runhidden waituntilterminated
+Filename: "{app}\ime-reg.exe"; Parameters: "install --dll64 ""{app}\ime_tsf_x64.dll"" --dll32 ""{app}\ime_tsf_x86.dll"" --icon ""{app}\icon.ico"""; Check: HasX86Dll; Flags: runhidden waituntilterminated
 ; Activate 夜录 (Yelu) and start daemon inside the ACTUAL logged-in desktop user's session
 ; (even when UAC elevated via a separate Admin account so the tray icon & %APPDATA%\Yelu belong to the desktop user!)
 Filename: "{app}\ime-reg.exe"; Parameters: "launch-desktop --wait ""{app}\ime-reg.exe"" activate-user"; Flags: runhidden waituntilterminated

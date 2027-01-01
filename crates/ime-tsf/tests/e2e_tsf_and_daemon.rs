@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use ime_ipc::{ClientRequest, DaemonResponse, CLSID_TIP_U128, DEFAULT_PIPE_NAME};
 use windows::core::{Interface, GUID, HRESULT, PCWSTR};
-use windows::Win32::Foundation::{CloseHandle, FreeLibrary, HANDLE, LPARAM, S_OK, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, FreeLibrary, HANDLE, LPARAM, POINT, RECT, S_OK, WPARAM};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, ReadFile, WriteFile, FILE_SHARE_NONE, OPEN_EXISTING,
 };
@@ -26,10 +26,12 @@ use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Pipes::WaitNamedPipeW;
 use windows::Win32::UI::TextServices::{
     CLSID_TF_ThreadMgr, GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION,
-    GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, ITfCompartmentMgr, ITfCompositionSink, ITfKeyEventSink,
-    ITfTextInputProcessor, ITfTextInputProcessorEx, ITfThreadFocusSink, ITfThreadMgr,
-    ITfThreadMgrEventSink,
+    GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, GUID_LBI_INPUTMODE, ITfCompartmentMgr, ITfCompositionSink,
+    ITfKeyEventSink, ITfLangBarItemButton, ITfLangBarItemMgr, ITfTextInputProcessor,
+    ITfTextInputProcessorEx, ITfThreadFocusSink, ITfThreadMgr, ITfThreadMgrEventSink,
+    TF_LBI_CLK_LEFT,
 };
+use windows::Win32::UI::WindowsAndMessaging::DestroyIcon;
 
 const GENERIC_RW: u32 = 0x8000_0000 | 0x4000_0000;
 
@@ -494,7 +496,44 @@ fn e2e_daemon_and_tsf_com() {
             drop(v0);
             drop(v1);
             drop(open_comp);
-            println!("[32/64] Keys + Ctrl+Space + OPENCLOSE compartment sync OK! Calling Deactivate...");
+
+            // Verify native Windows 11 taskbar GUID_LBI_INPUTMODE button renders crisp HICON
+            // AND toggles Chinese ("中") <-> English ("英") cleanly on left-click!
+            let lb_mgr: ITfLangBarItemMgr = tm.cast().expect("QI ITfLangBarItemMgr");
+            let lb_item = lb_mgr
+                .GetItem(&GUID_LBI_INPUTMODE)
+                .expect("GetItem(GUID_LBI_INPUTMODE)");
+            let lb_btn: ITfLangBarItemButton = lb_item.cast().expect("QI ITfLangBarItemButton");
+            assert_eq!(lb_btn.GetText().unwrap().to_string(), "中");
+            let hicon_zh = lb_btn.GetIcon().expect("GetIcon(中)");
+            assert!(!hicon_zh.is_invalid());
+            let _ = DestroyIcon(hicon_zh);
+
+            let rc_zero = RECT::default();
+            lb_btn
+                .OnClick(TF_LBI_CLK_LEFT, POINT { x: 0, y: 0 }, &rc_zero)
+                .expect("OnClick left -> English");
+            assert_eq!(lb_btn.GetText().unwrap().to_string(), "英");
+            assert!(
+                !key_sink.OnTestKeyDown(None, WPARAM(0x57), LPARAM(0)).unwrap().as_bool(),
+                "After left-clicking taskbar 中->英, 'W' MUST pass through untouched!"
+            );
+            let hicon_en = lb_btn.GetIcon().expect("GetIcon(英)");
+            assert!(!hicon_en.is_invalid());
+            let _ = DestroyIcon(hicon_en);
+
+            lb_btn
+                .OnClick(TF_LBI_CLK_LEFT, POINT { x: 0, y: 0 }, &rc_zero)
+                .expect("OnClick left -> Chinese");
+            assert_eq!(lb_btn.GetText().unwrap().to_string(), "中");
+            assert!(
+                key_sink.OnTestKeyDown(None, WPARAM(0x57), LPARAM(0)).unwrap().as_bool(),
+                "After left-clicking taskbar 英->中, 'W' MUST be eaten again!"
+            );
+            drop(lb_btn);
+            drop(lb_item);
+            drop(lb_mgr);
+            println!("[32/64] Keys + Ctrl+Space + OPENCLOSE + Taskbar 中/英 OnClick OK! Calling Deactivate...");
 
             tip_ex.Deactivate().expect("LingTypeTip::Deactivate");
             println!("[32/64] tip_ex.Deactivate OK! Calling tm.Deactivate...");

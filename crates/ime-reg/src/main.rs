@@ -12,8 +12,8 @@ use std::env;
 use std::path::PathBuf;
 
 use ime_ipc::{
-    CLSID_TIP_STR, CLSID_TIP_U128, GUID_PROFILE_U128, IME_DISPLAY_NAME, INSTALL_LAYOUT_TIP_STR,
-    LANGID_ZH_CN,
+    CLSID_TIP_STR, CLSID_TIP_U128, GUID_PROFILE_STR, GUID_PROFILE_U128, IME_DISPLAY_NAME,
+    INSTALL_LAYOUT_TIP_STR, LANGID_ZH_CN,
 };
 use windows::core::{s, w, GUID, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, BOOL, HANDLE};
@@ -29,7 +29,7 @@ use windows::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnviron
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Registry::{
     RegCreateKeyExW, RegDeleteTreeW, RegSetValueExW, HKEY_LOCAL_MACHINE, KEY_WOW64_32KEY,
-    KEY_WOW64_64KEY, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
+    KEY_WOW64_64KEY, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
 };
 use windows::Win32::System::Threading::{
     CreateProcessWithTokenW, GetCurrentProcess, OpenProcess, OpenProcessToken,
@@ -179,6 +179,19 @@ fn install(
             true,
             0,
         )?;
+    }
+
+    // `RegisterProfile` does not overwrite an existing profile's Description / IconFile on upgrade
+    // (leaving legacy "LingType 灵打中文输入法" or empty IconFile stuck in Windows Win+Space!).
+    // Explicitly sync Description, IconFile, and IconIndex in HKLM CTF TIP registry keys!
+    let profile_subkey = format!(
+        r"SOFTWARE\Microsoft\CTF\TIP\{CLSID_TIP_STR}\LanguageProfile\0x{LANGID_ZH_CN:08X}\{GUID_PROFILE_STR}"
+    );
+    let icon_str = icon.and_then(|p| p.to_str()).unwrap_or("");
+    for wow in [KEY_WOW64_64KEY.0, KEY_WOW64_32KEY.0] {
+        let _ = set_reg_sz(&profile_subkey, Some("Description"), IME_DISPLAY_NAME, wow);
+        let _ = set_reg_sz(&profile_subkey, Some("IconFile"), icon_str, wow);
+        let _ = set_reg_dword(&profile_subkey, "IconIndex", 0, wow);
     }
 
     // Register all 7 Windows 11 TSF capabilities (Immersive/UWP, COM-less, SecureMode, InputModeCompartment, etc.)
@@ -531,6 +544,41 @@ fn set_reg_sz(subkey: &str, name: Option<&str>, value: &str, wow_flag: u32) -> w
             0,
             REG_SZ,
             Some(val_bytes),
+        )
+    };
+    unsafe {
+        let _ = windows::Win32::System::Registry::RegCloseKey(hkey);
+    }
+    res.ok()
+}
+
+fn set_reg_dword(subkey: &str, name: &str, value: u32, wow_flag: u32) -> windows::core::Result<()> {
+    let sub_w = to_wide(subkey);
+    let mut hkey = windows::Win32::System::Registry::HKEY::default();
+    unsafe {
+        RegCreateKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(sub_w.as_ptr()),
+            0,
+            None,
+            REG_OPTION_NON_VOLATILE,
+            windows::Win32::System::Registry::REG_SAM_FLAGS(KEY_WRITE.0 | wow_flag),
+            None,
+            &mut hkey,
+            None,
+        )
+        .ok()?;
+    }
+
+    let name_w = to_wide(name);
+    let val_bytes = value.to_le_bytes();
+    let res = unsafe {
+        RegSetValueExW(
+            hkey,
+            PCWSTR(name_w.as_ptr()),
+            0,
+            REG_DWORD,
+            Some(&val_bytes),
         )
     };
     unsafe {

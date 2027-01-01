@@ -5,7 +5,9 @@
 //! 100% clean and native just like Microsoft Pinyin.
 
 use std::process::Command;
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread;
 
 use ime_core::memory::PersonalMemory;
 use ime_core::predictor::PredictionSensitivity;
@@ -14,12 +16,13 @@ use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, GetCursorPos,
-    GetWindowLongPtrW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW,
-    SetForegroundWindow, SetWindowLongPtrW, TrackPopupMenu, CREATESTRUCTW, GWLP_USERDATA, HMENU,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    GetCursorPos, GetWindowLongPtrW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW,
+    SetForegroundWindow, SetWindowLongPtrW, TrackPopupMenuEx, CREATESTRUCTW, GWLP_USERDATA, HMENU,
     IDYES, MB_DEFBUTTON2, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_YESNO, MENU_ITEM_FLAGS,
     MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP, WM_COMMAND, WM_CREATE, WM_NULL, WNDCLASSEXW,
+    TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CANCELMODE, WM_CREATE,
+    WM_NULL, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::pipe_server::{serialize_settings_json, SharedDaemonState};
@@ -30,6 +33,10 @@ use crate::updater::{
 
 /// Posted when the user right-clicks the native Windows 11 `中`/`英` IME taskbar button.
 pub const WM_SHOW_IME_MENU: u32 = WM_APP + 12;
+const WM_EXIT_DAEMON: u32 = WM_APP + 13;
+
+/// Tracks any currently-open popup menu helper window so a second right-click dismisses the first.
+static ACTIVE_MENU_HWND: AtomicIsize = AtomicIsize::new(0);
 
 // Menu command IDs
 const CMD_SCRIPT_SIMPLIFIED: usize = 2001;
@@ -98,8 +105,16 @@ impl TrayIcon {
             lpszClassName: class_name,
             ..Default::default()
         };
+        let popup_wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(popup_owner_wnd_proc),
+            hInstance: hinstance.into(),
+            lpszClassName: w!("YeluPopupOwnerClass"),
+            ..Default::default()
+        };
         unsafe {
             RegisterClassExW(&wc);
+            RegisterClassExW(&popup_wc);
         }
 
         let state_ptr = Box::into_raw(Box::new(TrayState {
@@ -111,10 +126,10 @@ impl TrayIcon {
 
         let hwnd = unsafe {
             CreateWindowExW(
-                Default::default(),
+                WS_EX_TOOLWINDOW,
                 class_name,
                 w!("Yelu Menu Host"),
-                Default::default(),
+                WS_POPUP,
                 0,
                 0,
                 0,
@@ -170,7 +185,69 @@ unsafe fn append_checked(menu: HMENU, checked: bool, id: usize, label: PCWSTR) {
     }
 }
 
-unsafe fn show_tray_menu(hwnd: HWND, state: &TrayState, anchor: Option<(i32, i32)>) {
+unsafe fn spawn_popup_menu_thread(main_hwnd: HWND, state: &TrayState, anchor: (i32, i32)) {
+    let old = ACTIVE_MENU_HWND.load(Ordering::Acquire);
+    if old != 0 {
+        unsafe {
+            let _ = PostMessageW(HWND(old as *mut _), WM_CANCELMODE, WPARAM(0), LPARAM(0));
+        }
+    }
+
+    let cloned = TrayState {
+        shared: state.shared.clone(),
+        popup_model: state.popup_model.clone(),
+        notify_ui: state.notify_ui.clone(),
+        updater: state.updater.clone(),
+    };
+    let main_raw = main_hwnd.0 as usize;
+
+    let _ = thread::Builder::new()
+        .name("yelu-ime-menu".into())
+        .spawn(move || unsafe {
+            let Ok(hinstance) = GetModuleHandleW(None) else {
+                return;
+            };
+            let mut pt = POINT::default();
+            if anchor.0 != 0 || anchor.1 != 0 {
+                pt.x = anchor.0;
+                pt.y = anchor.1;
+            } else {
+                let _ = GetCursorPos(&mut pt);
+            }
+            let Ok(owner) = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+                w!("YeluPopupOwnerClass"),
+                w!("夜录 (Yelu) Menu"),
+                WS_POPUP,
+                pt.x,
+                pt.y,
+                0,
+                0,
+                None,
+                None,
+                hinstance,
+                None,
+            ) else {
+                return;
+            };
+
+            let raw = owner.0 as isize;
+            let prev = ACTIVE_MENU_HWND.swap(raw, Ordering::AcqRel);
+            if prev != 0 && prev != raw {
+                let _ = PostMessageW(HWND(prev as *mut _), WM_CANCELMODE, WPARAM(0), LPARAM(0));
+            }
+
+            let chosen_cmd = show_tray_menu(owner, &cloned, pt);
+
+            let _ = ACTIVE_MENU_HWND.compare_exchange(raw, 0, Ordering::AcqRel, Ordering::Acquire);
+            if chosen_cmd != 0 {
+                handle_tray_command(owner, HWND(main_raw as *mut _), &cloned, chosen_cmd);
+            }
+            let _ = DestroyWindow(owner);
+        });
+}
+
+unsafe fn show_tray_menu(owner: HWND, state: &TrayState, pt: POINT) -> usize {
     let (
         script_mode,
         pred_enabled,
@@ -201,7 +278,7 @@ unsafe fn show_tray_menu(hwnd: HWND, state: &TrayState, anchor: Option<(i32, i32
     let update_state = state.updater.state();
 
     let Ok(root) = (unsafe { CreatePopupMenu() }) else {
-        return;
+        return 0;
     };
 
     unsafe {
@@ -401,26 +478,14 @@ unsafe fn show_tray_menu(hwnd: HWND, state: &TrayState, anchor: Option<(i32, i32
         let _ = AppendMenuW(root, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(root, MF_STRING, CMD_EXIT, w!("Exit 夜录 (Yelu)"));
 
-        let mut pt = POINT::default();
-        if let Some((ax, ay)) = anchor.filter(|&(x, y)| x != 0 || y != 0) {
-            pt.x = ax;
-            pt.y = ay;
-        } else {
-            let _ = GetCursorPos(&mut pt);
-        }
-        let _ = SetForegroundWindow(hwnd);
-        let _ = TrackPopupMenu(
-            root,
-            TPM_BOTTOMALIGN | TPM_LEFTALIGN | TPM_RIGHTBUTTON,
-            pt.x,
-            pt.y,
-            0,
-            hwnd,
-            None,
-        );
-        // Required per MSDN so clicking outside the menu dismisses it reliably next time.
-        let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+        // KB 135788: activate our topmost tool window first so TrackPopupMenuEx takes focus cleanly
+        // and dismisses immediately when clicking anywhere outside!
+        let _ = SetForegroundWindow(owner);
+        let flags = TPM_RETURNCMD | TPM_NONOTIFY | TPM_BOTTOMALIGN | TPM_LEFTALIGN | TPM_RIGHTBUTTON;
+        let cmd = TrackPopupMenuEx(root, flags.0, pt.x, pt.y, owner, None);
+        let _ = PostMessageW(owner, WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(root);
+        cmd.0.max(0) as usize
     }
 }
 
@@ -444,7 +509,7 @@ fn persist_settings(state: &TrayState) {
     }
 }
 
-fn handle_tray_command(hwnd: HWND, state: &TrayState, cmd: usize) {
+fn handle_tray_command(hwnd: HWND, main_hwnd: HWND, state: &TrayState, cmd: usize) {
     let mut changed_settings = true;
     let mut changed_ui = false;
 
@@ -602,7 +667,9 @@ fn handle_tray_command(hwnd: HWND, state: &TrayState, cmd: usize) {
         }
         CMD_EXIT => {
             changed_settings = false;
-            unsafe { PostQuitMessage(0) };
+            unsafe {
+                let _ = PostMessageW(main_hwnd, WM_EXIT_DAEMON, WPARAM(0), LPARAM(0));
+            }
         }
         _ => {
             changed_settings = false;
@@ -634,8 +701,12 @@ unsafe extern "system" fn tray_wnd_proc(
             if !ptr.is_null() {
                 let x = wparam.0 as isize as i32;
                 let y = lparam.0 as i32;
-                unsafe { show_tray_menu(hwnd, &*ptr, Some((x, y))) };
+                unsafe { spawn_popup_menu_thread(hwnd, &*ptr, (x, y)) };
             }
+            LRESULT(0)
+        }
+        WM_EXIT_DAEMON => {
+            unsafe { PostQuitMessage(0) };
             LRESULT(0)
         }
         WM_TRAY_UPDATE_EVENT => {
@@ -708,14 +779,15 @@ unsafe extern "system" fn tray_wnd_proc(
             }
             LRESULT(0)
         }
-        WM_COMMAND => {
-            let cmd = wparam.0 & 0xFFFF;
-            let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const TrayState;
-            if !ptr.is_null() {
-                handle_tray_command(hwnd, unsafe { &*ptr }, cmd);
-            }
-            LRESULT(0)
-        }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
+}
+
+unsafe extern "system" fn popup_owner_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }

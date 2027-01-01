@@ -35,6 +35,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::Com::{IClassFactory, IClassFactory_Impl};
 use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
+use windows::Win32::System::Ole::{CONNECT_E_CANNOTCONNECT, CONNECT_E_NOCONNECTION};
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
 use windows::Win32::System::Threading::GetCurrentProcessId;
@@ -51,13 +52,13 @@ use windows::Win32::UI::TextServices::{
     ITfThreadFocusSink_Impl, ITfThreadMgr, ITfThreadMgrEventSink, ITfThreadMgrEventSink_Impl,
     INSERT_TEXT_AT_SELECTION_FLAGS, TF_ANCHOR_END, TF_CONVERSIONMODE_ALPHANUMERIC,
     TF_CONVERSIONMODE_NATIVE, TF_ES_ASYNCDONTCARE, TF_ES_READWRITE, TF_IAS_QUERYONLY,
-    TF_INVALID_COOKIE, TF_LANGBARITEMINFO, TF_LBI_CLK_RIGHT, TF_LBI_ICON, TF_LBI_STYLE_BTN_BUTTON,
-    TF_LBI_STYLE_SHOWNINTRAY, TF_LBI_TEXT, TF_LBI_TOOLTIP, TF_MOD_CONTROL, TF_PRESERVEDKEY,
-    TF_SELECTION, TfLBIClick,
+    TF_INVALID_COOKIE, TF_LANGBARITEMINFO, TF_LBI_CLK_RIGHT, TF_LBI_ICON, TF_LBI_STATUS,
+    TF_LBI_STYLE_BTN_BUTTON, TF_LBI_STYLE_SHOWNINTRAY, TF_LBI_TEXT, TF_LBI_TOOLTIP,
+    TF_MOD_CONTROL, TF_PRESERVEDKEY, TF_SELECTION, TfLBIClick,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateIconIndirect, GetCursorPos, GetGUIThreadInfo, GetSystemMetrics, GUITHREADINFO, HICON,
-    ICONINFO, SM_CXSMICON,
+    AllowSetForegroundWindow, CreateIconIndirect, GetCursorPos, GetGUIThreadInfo,
+    GetSystemMetrics, ASFW_ANY, GUITHREADINFO, HICON, ICONINFO, SM_CXSMICON,
 };
 
 use crate::pipe_client::PipeClient;
@@ -150,7 +151,7 @@ struct TipInner {
     openclose_sink_cookie: u32,
     updating_compartment: Rc<Cell<bool>>,
     lang_bar_item: Option<ITfLangBarItem>,
-    lang_bar_sink: Rc<RefCell<Option<ITfLangBarItemSink>>>,
+    lang_bar_sinks: Rc<RefCell<Vec<(u32, ITfLangBarItemSink)>>>,
     composition: Rc<RefCell<Option<ITfComposition>>>,
     pipe: Rc<RefCell<PipeClient>>,
     session_id: u64,
@@ -158,6 +159,13 @@ struct TipInner {
     is_composing: bool,
     in_prediction_mode: bool,
     last_committed_cjk: bool,
+}
+
+fn notify_lang_bar_sinks(sinks: &Rc<RefCell<Vec<(u32, ITfLangBarItemSink)>>>) {
+    let cloned: Vec<ITfLangBarItemSink> = sinks.borrow().iter().map(|(_, s)| s.clone()).collect();
+    for sink in cloned {
+        let _ = unsafe { sink.OnUpdate(TF_LBI_ICON | TF_LBI_STATUS | TF_LBI_TEXT | TF_LBI_TOOLTIP) };
+    }
 }
 
 #[implement(
@@ -190,7 +198,7 @@ impl LingTypeTip {
                 openclose_sink_cookie: TF_INVALID_COOKIE,
                 updating_compartment: Rc::new(Cell::new(false)),
                 lang_bar_item: None,
-                lang_bar_sink: Rc::new(RefCell::new(None)),
+                lang_bar_sinks: Rc::new(RefCell::new(Vec::new())),
                 composition: Rc::new(RefCell::new(None)),
                 pipe: Rc::new(RefCell::new(PipeClient::new(hmod))),
                 session_id: pid,
@@ -247,7 +255,10 @@ impl LingTypeTip_Impl {
             let _ = unsafe { km.PreserveKey(tid, &GUID_PRESERVEDKEY_TOGGLE_EN, &PK_CTRL_SPACE, &desc) };
         }
 
-        // Register native Windows 11 Language Bar Input Mode button ("中" / "英") via GUID_LBI_INPUTMODE
+        // Initialize compartments FIRST (OPEN=1, CONVERSION=NATIVE) before adding the taskbar
+        // GUID_LBI_INPUTMODE button, and advise standalone ITfCompartmentEventSink ONLY on
+        // GUID_COMPARTMENT_KEYBOARD_OPENCLOSE (which Windows 11's `Ctrl+Space` toggles!).
+        // Never listen to CONVERSION changes because Windows resets CONVERSION=0 on app focus!
         let (openclose_comp_opt, conv_comp_opt) = if let Ok(comp_mgr) = tm.cast::<ITfCompartmentMgr>() {
             (
                 unsafe { comp_mgr.GetCompartment(&GUID_COMPARTMENT_KEYBOARD_OPENCLOSE) }.ok(),
@@ -257,51 +268,19 @@ impl LingTypeTip_Impl {
             (None, None)
         };
 
-        if let Ok(lb_mgr) = tm.cast::<ITfLangBarItemMgr>() {
-            let (en_rc, upd_rc, sink_rc, pipe_rc, sid) = {
-                let inner = self.inner.borrow();
-                (
-                    inner.english_mode.clone(),
-                    inner.updating_compartment.clone(),
-                    inner.lang_bar_sink.clone(),
-                    inner.pipe.clone(),
-                    inner.session_id,
-                )
-            };
-            let btn: ITfLangBarItemButton = LingTypeLangBarButton::new(
-                en_rc,
-                upd_rc,
-                sink_rc,
-                openclose_comp_opt.clone(),
-                conv_comp_opt.clone(),
-                tid,
-                pipe_rc,
-                sid,
-            )
-            .into();
-            let item: ITfLangBarItem = btn.into();
-            if unsafe { lb_mgr.AddItem(&item) }.is_ok() {
-                self.inner.borrow_mut().lang_bar_item = Some(item);
-            }
-        }
-
-        // Mark keyboard compartment OPEN (1) AND conversion mode NATIVE (Chinese), AND advise
-        // standalone ITfCompartmentEventSink ONLY on GUID_COMPARTMENT_KEYBOARD_OPENCLOSE (which
-        // Windows 11's `Ctrl+Space` toggles!). Never listen to CONVERSION changes because Windows
-        // resets CONVERSION=0 automatically on app focus in Notepad/VS Code!
         if openclose_comp_opt.is_some() || conv_comp_opt.is_some() {
-            let (en_rc, upd_rc, sink_rc, pipe_rc, sid) = {
+            let (en_rc, upd_rc, sinks_rc, pipe_rc, sid) = {
                 let inner = self.inner.borrow();
                 (
                     inner.english_mode.clone(),
                     inner.updating_compartment.clone(),
-                    inner.lang_bar_sink.clone(),
+                    inner.lang_bar_sinks.clone(),
                     inner.pipe.clone(),
                     inner.session_id,
                 )
             };
             upd_rc.set(true);
-            if let Some(comp) = openclose_comp_opt {
+            if let Some(ref comp) = openclose_comp_opt {
                 let var = windows::core::VARIANT::from(1i32);
                 let _ = unsafe { comp.SetValue(tid, &var) };
                 if let Ok(src) = comp.cast::<ITfSource>() {
@@ -309,7 +288,7 @@ impl LingTypeTip_Impl {
                         comp.clone(),
                         en_rc,
                         upd_rc.clone(),
-                        sink_rc,
+                        sinks_rc,
                         pipe_rc,
                         sid,
                     )
@@ -319,11 +298,42 @@ impl LingTypeTip_Impl {
                     }
                 }
             }
-            if let Some(conv) = conv_comp_opt {
+            if let Some(ref conv) = conv_comp_opt {
                 let var = windows::core::VARIANT::from(TF_CONVERSIONMODE_NATIVE as i32);
                 let _ = unsafe { conv.SetValue(tid, &var) };
             }
             upd_rc.set(false);
+        }
+
+        // Register native Windows 11 Language Bar Input Mode button ("中" / "英") via GUID_LBI_INPUTMODE
+        if let Ok(lb_mgr) = tm.cast::<ITfLangBarItemMgr>() {
+            let (en_rc, upd_rc, sinks_rc, pipe_rc, sid) = {
+                let inner = self.inner.borrow();
+                (
+                    inner.english_mode.clone(),
+                    inner.updating_compartment.clone(),
+                    inner.lang_bar_sinks.clone(),
+                    inner.pipe.clone(),
+                    inner.session_id,
+                )
+            };
+            let btn: ITfLangBarItemButton = LingTypeLangBarButton::new(
+                en_rc,
+                upd_rc,
+                sinks_rc,
+                openclose_comp_opt,
+                conv_comp_opt,
+                tid,
+                pipe_rc,
+                sid,
+            )
+            .into();
+            let add_res = unsafe { lb_mgr.AddItem(&btn) };
+            trace_log(&format!("ActivateEx LangBar AddItem -> {add_res:?}"));
+            if add_res.is_ok() {
+                let item: ITfLangBarItem = btn.into();
+                self.inner.borrow_mut().lang_bar_item = Some(item);
+            }
         }
 
         // Notify daemon of host process
@@ -377,7 +387,7 @@ impl LingTypeTip_Impl {
     /// Set Chinese (`false`) vs English passthrough (`true`) mode, updating both TSF compartments,
     /// clearing any active composition/popup when turning IME off, and refreshing the taskbar `中`/`英` icon.
     fn apply_english_mode(&self, now_english: bool, pic: Option<&ITfContext>, write_compartments: bool) {
-        let (tm_opt, tid, had_comp, pipe_rc, sid, sink_rc) = {
+        let (tm_opt, tid, had_comp, pipe_rc, sid, sinks_rc) = {
             let mut inner = self.inner.borrow_mut();
             inner.english_mode.set(now_english);
             let had_comp = inner.is_composing || inner.composition.borrow().is_some();
@@ -392,7 +402,7 @@ impl LingTypeTip_Impl {
                 had_comp,
                 inner.pipe.clone(),
                 inner.session_id,
-                inner.lang_bar_sink.clone(),
+                inner.lang_bar_sinks.clone(),
             )
         };
 
@@ -437,9 +447,7 @@ impl LingTypeTip_Impl {
         }
 
         // Refresh Windows 11 taskbar input indicator icon & tooltip (`中` <-> `英`) immediately!
-        if let Some(ref sink) = *sink_rc.borrow() {
-            let _ = unsafe { sink.OnUpdate(TF_LBI_ICON | TF_LBI_TEXT | TF_LBI_TOOLTIP) };
-        }
+        notify_lang_bar_sinks(&sinks_rc);
         trace_log(&format!(
             "Mode switched: english_mode={now_english} ({})",
             if now_english { "英" } else { "中" }
@@ -543,7 +551,7 @@ impl ITfTextInputProcessor_Impl for LingTypeTip_Impl {
                 let _ = unsafe { km.UnadviseKeyEventSink(tid) };
             }
         }
-        *self.inner.borrow().lang_bar_sink.borrow_mut() = None;
+        self.inner.borrow().lang_bar_sinks.borrow_mut().clear();
         let _ = pipe_rc
             .borrow_mut()
             .send(&ClientRequest::ResetSession { session_id: sid });
@@ -831,7 +839,7 @@ struct CompartmentSink {
     comp: ITfCompartment,
     english_mode: Rc<Cell<bool>>,
     updating_compartment: Rc<Cell<bool>>,
-    lang_bar_sink: Rc<RefCell<Option<ITfLangBarItemSink>>>,
+    lang_bar_sinks: Rc<RefCell<Vec<(u32, ITfLangBarItemSink)>>>,
     pipe: Rc<RefCell<PipeClient>>,
     session_id: u64,
 }
@@ -841,7 +849,7 @@ impl CompartmentSink {
         comp: ITfCompartment,
         english_mode: Rc<Cell<bool>>,
         updating_compartment: Rc<Cell<bool>>,
-        lang_bar_sink: Rc<RefCell<Option<ITfLangBarItemSink>>>,
+        lang_bar_sinks: Rc<RefCell<Vec<(u32, ITfLangBarItemSink)>>>,
         pipe: Rc<RefCell<PipeClient>>,
         session_id: u64,
     ) -> Self {
@@ -850,7 +858,7 @@ impl CompartmentSink {
             comp,
             english_mode,
             updating_compartment,
-            lang_bar_sink,
+            lang_bar_sinks,
             pipe,
             session_id,
         }
@@ -878,9 +886,7 @@ impl ITfCompartmentEventSink_Impl for CompartmentSink_Impl {
                             session_id: self.session_id,
                         });
                     }
-                    if let Some(ref sink) = *self.lang_bar_sink.borrow() {
-                        let _ = unsafe { sink.OnUpdate(TF_LBI_ICON | TF_LBI_TEXT | TF_LBI_TOOLTIP) };
-                    }
+                    notify_lang_bar_sinks(&self.lang_bar_sinks);
                     trace_log(&format!(
                         "Compartment OPENCLOSE changed -> val={v} (english_mode={now_en})"
                     ));
@@ -1380,7 +1386,8 @@ fn render_mode_hicon(english_mode: bool) -> windows::core::Result<HICON> {
 struct LingTypeLangBarButton {
     english_mode: Rc<Cell<bool>>,
     updating_compartment: Rc<Cell<bool>>,
-    sink: Rc<RefCell<Option<ITfLangBarItemSink>>>,
+    sinks: Rc<RefCell<Vec<(u32, ITfLangBarItemSink)>>>,
+    next_cookie: Cell<u32>,
     openclose_comp: Option<ITfCompartment>,
     conv_comp: Option<ITfCompartment>,
     client_id: u32,
@@ -1393,7 +1400,7 @@ impl LingTypeLangBarButton {
     fn new(
         english_mode: Rc<Cell<bool>>,
         updating_compartment: Rc<Cell<bool>>,
-        sink: Rc<RefCell<Option<ITfLangBarItemSink>>>,
+        sinks: Rc<RefCell<Vec<(u32, ITfLangBarItemSink)>>>,
         openclose_comp: Option<ITfCompartment>,
         conv_comp: Option<ITfCompartment>,
         client_id: u32,
@@ -1404,7 +1411,8 @@ impl LingTypeLangBarButton {
         Self {
             english_mode,
             updating_compartment,
-            sink,
+            sinks,
+            next_cookie: Cell::new(1),
             openclose_comp,
             conv_comp,
             client_id,
@@ -1446,6 +1454,7 @@ impl ITfLangBarItem_Impl for LingTypeLangBarButton_Impl {
     }
 
     fn Show(&self, _fshow: BOOL) -> windows::core::Result<()> {
+        notify_lang_bar_sinks(&self.sinks);
         Ok(())
     }
 
@@ -1466,6 +1475,10 @@ impl ITfLangBarItemButton_Impl for LingTypeLangBarButton_Impl {
         pt: &POINT,
         prcarea: *const RECT,
     ) -> windows::core::Result<()> {
+        trace_log(&format!(
+            "LangBar OnClick click={} pt=({}, {})",
+            click.0, pt.x, pt.y
+        ));
         if click == TF_LBI_CLK_RIGHT {
             let (mut x, mut y) = (pt.x, pt.y);
             if x == 0 && y == 0 {
@@ -1479,8 +1492,16 @@ impl ITfLangBarItemButton_Impl for LingTypeLangBarButton_Impl {
                     y = r.top;
                 }
             }
-            let _ = self.pipe.borrow_mut().send(&ClientRequest::ShowMenu { x, y });
-            trace_log(&format!("Taskbar button right-clicked at ({x}, {y}) -> ShowMenu"));
+            // Grant foreground activation rights to `ime-daemon.exe` so its TrackPopupMenuEx
+            // can take focus cleanly and dismiss when clicking outside!
+            unsafe {
+                let _ = AllowSetForegroundWindow(ASFW_ANY);
+            }
+            let sent = self.pipe.borrow_mut().send(&ClientRequest::ShowMenu { x, y });
+            trace_log(&format!(
+                "Taskbar button right-clicked at ({x}, {y}) -> ShowMenu resp={}",
+                sent.is_some()
+            ));
             return Ok(());
         }
 
@@ -1506,21 +1527,22 @@ impl ITfLangBarItemButton_Impl for LingTypeLangBarButton_Impl {
             let _ = unsafe { conv.SetValue(self.client_id, &var) };
         }
         self.updating_compartment.set(false);
-        if let Some(ref sink) = *self.sink.borrow() {
-            let _ = unsafe { sink.OnUpdate(TF_LBI_ICON | TF_LBI_TEXT | TF_LBI_TOOLTIP) };
-        }
+        notify_lang_bar_sinks(&self.sinks);
         trace_log(&format!(
-            "Taskbar button clicked -> english_mode={now_english} ({})",
-            if now_english { "英" } else { "中" }
+            "Taskbar button left-clicked -> english_mode={now_english} ({}, sinks={})",
+            if now_english { "英" } else { "中" },
+            self.sinks.borrow().len()
         ));
         Ok(())
     }
 
     fn InitMenu(&self, _pmenu: Option<&ITfMenu>) -> windows::core::Result<()> {
+        trace_log("LangBar InitMenu called");
         Ok(())
     }
 
-    fn OnMenuSelect(&self, _wid: u32) -> windows::core::Result<()> {
+    fn OnMenuSelect(&self, wid: u32) -> windows::core::Result<()> {
+        trace_log(&format!("LangBar OnMenuSelect wid={wid}"));
         Ok(())
     }
 
@@ -1547,19 +1569,28 @@ impl ITfSource_Impl for LingTypeLangBarButton_Impl {
             return Err(E_FAIL.into());
         }
         if unsafe { *riid } != ITfLangBarItemSink::IID {
-            return Err(windows::Win32::Foundation::E_NOINTERFACE.into());
+            return Err(CONNECT_E_CANNOTCONNECT.into());
         }
         let Some(u) = punk else {
             return Err(E_FAIL.into());
         };
         let s: ITfLangBarItemSink = u.cast()?;
-        *self.sink.borrow_mut() = Some(s);
-        Ok(1)
+        let cookie = self.next_cookie.get();
+        self.next_cookie.set(cookie.wrapping_add(1).max(1));
+        self.sinks.borrow_mut().push((cookie, s));
+        trace_log(&format!(
+            "LangBar AdviseSink -> cookie={cookie} (total={})",
+            self.sinks.borrow().len()
+        ));
+        Ok(cookie)
     }
 
     fn UnadviseSink(&self, dwcookie: u32) -> windows::core::Result<()> {
-        if dwcookie == 1 {
-            *self.sink.borrow_mut() = None;
+        let mut list = self.sinks.borrow_mut();
+        let before = list.len();
+        list.retain(|(c, _)| *c != dwcookie);
+        if list.len() == before {
+            return Err(CONNECT_E_NOCONNECTION.into());
         }
         Ok(())
     }
