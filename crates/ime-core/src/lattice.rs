@@ -73,6 +73,10 @@ struct LatticeEdge {
     acoustic_cost: f32,
     is_exact_full: bool,
     is_abbrev_or_tail: bool,
+    /// If this Chinese edge ends with an `InitialAbbrev` syllable, holds that syllable's
+    /// byte start offset so beam search can penalize ripping a full Pinyin syllable in half
+    /// right before a lowercase English edge (e.g. `xiexienill` -> `xie'xie'n` + `ill`).
+    trailing_abbrev_start: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -85,6 +89,7 @@ struct BeamState {
     langs: Vec<TokenLang>,
     all_exact_full: bool,
     used_abbrev_or_tail: bool,
+    trailing_abbrev_start: Option<usize>,
 }
 
 /// Decode a raw ASCII input buffer into ranked Simplified Chinese, English, and Mixed candidates.
@@ -110,12 +115,13 @@ pub fn decode_bilingual_lattice<M: LanguageModel>(
     });
     let is_known_en_word = en_trie.lookup_exact(&lower).is_some();
     let is_known_en_prefix = !en_trie.lookup_prefix(&lower, 1).is_empty();
+    let is_known_en = is_known_en_word || memory.has_english_word(&lower);
     // Only treat the ENTIRE buffer as `strong_en` when it actually looks like a single English
-    // word / code identifier — NOT a long lowercase mixed ZH+EN sentence like `badaimapushdaogithub`
-    // or `zhegeapiyoubug` that happens to embed an English word!
+    // word / code identifier — NOT a lowercase mixed ZH+EN or jianpin buffer (`woainbb`,
+    // `badaimapushdaogithub`, `zhegeapiyoubug`) that happens to contain a double consonant or
+    // embedded English word!
     let strong_en = has_upper_or_code_punct
-        || (looks_strongly_english_or_code(raw)
-            && (is_known_en_word || is_known_en_prefix || raw.len() <= 8));
+        || (looks_strongly_english_or_code(raw) && (is_known_en || is_known_en_prefix));
     let clean_py = !strong_en && is_clean_pinyin_sequence(&lower);
     let is_single_exact_syllable =
         !strong_en && !lower.contains('\'') && is_valid_syllable(&lower);
@@ -165,6 +171,7 @@ pub fn decode_bilingual_lattice<M: LanguageModel>(
                                     -2.6,
                                     false,
                                     false,
+                                    None,
                                 );
                             }
                         }
@@ -189,6 +196,7 @@ pub fn decode_bilingual_lattice<M: LanguageModel>(
         langs: Vec::new(),
         all_exact_full: true,
         used_abbrev_or_tail: false,
+        trailing_abbrev_start: None,
     });
 
     let switch_penalty = match app {
@@ -217,9 +225,29 @@ pub fn decode_bilingual_lattice<M: LanguageModel>(
                     Some(&prev_lang) if prev_lang != edge.lang => switch_penalty,
                     _ => 0.0,
                 };
+                // Penalize ripping an exact Pinyin syllable in half via `InitialAbbrev` right
+                // before a lowercase English edge (e.g. `xiexienill` -> `xie'xie'n` + `ill`,
+                // `tashill` -> `ta's` + `hill` / `ta'sh` + `ill`, `wodegg` -> `wo'd` + `egg`).
+                let mut mid_syl_en_penalty = 0.0f32;
+                if state.langs.last() == Some(&TokenLang::Chinese) && edge.lang == TokenLang::English {
+                    if let Some(abbrev_start) = state.trailing_abbrev_start {
+                        let edge_has_upper = edge.text.bytes().any(|b| b.is_ascii_uppercase());
+                        if !edge_has_upper && abbrev_start < pos {
+                            let max_k = (abbrev_start + 6).min(n);
+                            if ((pos + 1)..=max_k)
+                                .any(|k| is_valid_syllable(&lower[abbrev_start..k]))
+                            {
+                                mid_syl_en_penalty = -5.5;
+                            }
+                        }
+                    }
+                }
 
-                let new_acoustic_personal =
-                    state.acoustic_personal + edge.acoustic_cost + personal_score + lang_switch;
+                let new_acoustic_personal = state.acoustic_personal
+                    + edge.acoustic_cost
+                    + personal_score
+                    + lang_switch
+                    + mid_syl_en_penalty;
                 let new_stage1_lm =
                     state.stage1_lm + (edge.base_score - edge.acoustic_cost) + lm_score * 0.85;
                 let new_score = new_acoustic_personal + new_stage1_lm;
@@ -239,6 +267,7 @@ pub fn decode_bilingual_lattice<M: LanguageModel>(
                     langs,
                     all_exact_full: state.all_exact_full && edge.is_exact_full,
                     used_abbrev_or_tail: state.used_abbrev_or_tail || edge.is_abbrev_or_tail,
+                    trailing_abbrev_start: edge.trailing_abbrev_start,
                 });
             }
         }
@@ -955,11 +984,25 @@ pub fn decode_bilingual_lattice<M: LanguageModel>(
                 // first-syllable candidates so users can always fall back to char-by-char selection!
                 let alt_first_chars = collect_first_char_alts(pos1, &mut seen);
                 if !alt_first_chars.is_empty() {
-                    // Place single-char alternatives after strong 2-syllable Chinese matches, before raw ASCII fallback.
-                    let insert_at = candidates
+                    // Place single-char alternatives after strong 2-syllable Chinese matches,
+                    // never ahead of full-span 2-char Chinese words even if an English word ranks #1.
+                    let last_full_zh = candidates
                         .iter()
-                        .position(|c| c.text == raw && c.lang == TokenLang::English)
-                        .unwrap_or(candidates.len());
+                        .rposition(|c| {
+                            c.consumed_bytes == n
+                                && c.lang != TokenLang::English
+                                && !c.is_prediction
+                        })
+                        .map(|i| i + 1);
+                    let raw_en_pos = candidates
+                        .iter()
+                        .position(|c| c.text == raw && c.lang == TokenLang::English);
+                    let insert_at = match (last_full_zh, raw_en_pos) {
+                        (Some(zh_end), Some(en_pos)) if en_pos >= zh_end => en_pos,
+                        (Some(zh_end), _) => zh_end,
+                        (None, Some(en_pos)) => en_pos,
+                        (None, None) => candidates.len(),
+                    };
                     let tail = candidates.split_off(insert_at);
                     candidates.extend(alt_first_chars);
                     candidates.extend(tail);
@@ -1072,17 +1115,28 @@ fn add_chinese_word_edges(
         if syl_dag[start].is_empty() {
             continue;
         }
-        let mut stack: Vec<(usize, Vec<String>, Vec<SyllableKind>, f32)> = Vec::new();
+        let mut stack: Vec<(usize, usize, Vec<String>, Vec<SyllableKind>, f32)> = Vec::new();
         for e in &syl_dag[start] {
             if is_single_exact_syllable && (e.end != n || e.kind != SyllableKind::Exact) {
                 continue;
             }
-            stack.push((e.end, vec![e.text.clone()], vec![e.kind.clone()], e.cost));
+            stack.push((
+                e.end,
+                start,
+                vec![e.text.clone()],
+                vec![e.kind.clone()],
+                e.cost,
+            ));
         }
 
-        while let Some((end, syls, kinds, cost)) = stack.pop() {
+        while let Some((end, last_syl_start, syls, kinds, cost)) = stack.pop() {
             let has_abbrev = kinds.iter().any(|k| *k == SyllableKind::InitialAbbrev);
             let has_tail = kinds.last() == Some(&SyllableKind::TailPrefix);
+            let trailing_abbrev_start = if kinds.last() == Some(&SyllableKind::InitialAbbrev) {
+                Some(last_syl_start)
+            } else {
+                None
+            };
 
             if !has_abbrev && !has_tail {
                 let is_exact_full = !kinds.iter().any(|k| *k == SyllableKind::TypoCorrection);
@@ -1114,21 +1168,25 @@ fn add_chinese_word_edges(
                         cost,
                         is_exact_full,
                         false,
+                        None,
                     );
                 }
-                for (word, boost) in memory.lookup_pinyin_override(&key) {
-                    if allow_edge(&word) {
-                        let ac = boost + 3.5 + cost;
-                        push_lattice_edge(
-                            &mut edges[start],
-                            end,
-                            word,
-                            TokenLang::Chinese,
-                            ac + multi_syl_bonus(syls.len()),
-                            ac,
-                            is_exact_full,
-                            false,
-                        );
+                if (start == 0 && end == n) || syls.len() >= 2 {
+                    for (word, boost) in memory.lookup_pinyin_override(&key) {
+                        if allow_edge(&word) {
+                            let ac = boost + 3.5 + cost;
+                            push_lattice_edge(
+                                &mut edges[start],
+                                end,
+                                word,
+                                TokenLang::Chinese,
+                                ac + multi_syl_bonus(syls.len()),
+                                ac,
+                                is_exact_full,
+                                false,
+                                None,
+                            );
+                        }
                     }
                 }
 
@@ -1154,6 +1212,7 @@ fn add_chinese_word_edges(
                             cost,
                             is_exact_full,
                             false,
+                            None,
                         );
                     }
                 }
@@ -1209,6 +1268,7 @@ fn add_chinese_word_edges(
                                     cost + fcost,
                                     false,
                                     false,
+                                    None,
                                 );
                             }
                         }
@@ -1231,6 +1291,7 @@ fn add_chinese_word_edges(
                         cost,
                         false,
                         true,
+                        None,
                     );
                 }
             } else if has_abbrev && !has_tail {
@@ -1272,6 +1333,7 @@ fn add_chinese_word_edges(
                             ac,
                             false,
                             true,
+                            trailing_abbrev_start,
                         );
                     }
                 } else {
@@ -1292,6 +1354,7 @@ fn add_chinese_word_edges(
                             ac,
                             false,
                             true,
+                            trailing_abbrev_start,
                         );
                     }
                     if syls.iter().all(|s| s.len() == 1) {
@@ -1311,6 +1374,7 @@ fn add_chinese_word_edges(
                                 ac,
                                 false,
                                 true,
+                                trailing_abbrev_start,
                             );
                         }
                     }
@@ -1329,7 +1393,13 @@ fn add_chinese_word_edges(
                     next_syls.push(next_e.text.clone());
                     let mut next_kinds = kinds.clone();
                     next_kinds.push(next_e.kind.clone());
-                    stack.push((next_e.end, next_syls, next_kinds, cost + next_e.cost));
+                    stack.push((
+                        next_e.end,
+                        end,
+                        next_syls,
+                        next_kinds,
+                        cost + next_e.cost,
+                    ));
                 }
             }
         }
@@ -1398,9 +1468,11 @@ fn add_english_edges(
 
             if let Some(entry) = trie_node.and_then(|node| en_trie.node_word(node)) {
                 let text = preserve_case_if_needed(slice_raw, &entry.text);
+                let is_embedded = !(start == 0 && end == n);
+                let has_upper = slice_raw.bytes().any(|b| b.is_ascii_uppercase());
                 // Penalize short 2-3 char English words that collide with common Pinyin (e.g. `can`, `hen`, `man`, `ban`, `fan`, `dan`, `shi`...)
-                // and 2-char lowercase consonant-only fragments inside longer jianpin strings (e.g. `ls` inside `wsndls`),
-                // unless the whole buffer looks English or it's an uppercase/standalone acronym (`PR`, `AI`, `UI`, `ls`).
+                // and 2-char lowercase consonant-only fragments (`mm`, `ll`, `dd`, `bb`, `ls`, `mr`, `dr`, `pm`),
+                // unless the whole buffer looks English or it's an uppercase/code acronym (`PR`, `AI`, `UI`).
                 let collides_with_pinyin = !strong_en && is_clean_pinyin_sequence(slice_low);
                 let is_code_acronym = app == AppContext::Code
                     && entry.text.len() == 2
@@ -1411,37 +1483,70 @@ fn add_english_edges(
                     && n > 2
                     && !strong_en
                     && !is_code_acronym
-                    && !slice_raw.bytes().any(|b| b.is_ascii_uppercase());
+                    && !has_upper;
+                let is_consonant_only_2char = len == 2
+                    && !has_upper
+                    && !is_code_acronym
+                    && !strong_en
+                    && !slice_low
+                        .bytes()
+                        .any(|b| matches!(b, b'a' | b'e' | b'i' | b'o' | b'u' | b'y'));
                 let collision_penalty = if is_embedded_short_en {
                     -4.5
+                } else if is_consonant_only_2char {
+                    -3.5
                 } else if is_code_acronym {
                     -0.6
                 } else if collides_with_pinyin && len <= 4 {
                     -2.4
                 } else if collides_with_pinyin {
                     -1.2
+                } else if is_embedded && !has_upper && app != AppContext::Code {
+                    0.0
                 } else {
                     0.9
                 };
                 let whole_bonus = if start == 0 && end == n && strong_en {
                     1.6
-                } else if start == 0 && end == n && !clean_py {
+                } else if start == 0 && end == n && !clean_py && !is_consonant_only_2char {
                     0.8
                 } else {
                     0.0
                 };
-                // Reward consuming more characters in one clean English word.
-                let length_bonus = (len as f32 - 1.5).max(0.0) * 0.45;
-                let en_ac = app_en_bonus + collision_penalty + whole_bonus + length_bonus;
+                let is_rare_embedded = is_embedded && !has_upper && entry.log_prob < -4.5;
+                // Reward consuming more characters in one clean English word (only for common/tech
+                // words, not rare low-frequency embedded dictionary entries like `dell`/`youll`/`ebb`).
+                let length_bonus = if is_rare_embedded {
+                    0.0
+                } else {
+                    (len as f32 - 1.5).max(0.0) * 0.45
+                };
+                let rare_embedded_pen = if is_rare_embedded && app != AppContext::Code && entry.log_prob < -5.5 {
+                    -1.8
+                } else {
+                    0.0
+                };
+                let en_ac =
+                    app_en_bonus + collision_penalty + whole_bonus + length_bonus + rare_embedded_pen;
+                // Preserve rarity of low-frequency embedded lowercase English words (e.g. `dell`,
+                // `youll`, `ebb`) at full weight in Stage-2 neural reranking, since the neural LM
+                // scores all OOV English tokens identically as `<UNK>` and `0.32 * stage1_lm`
+                // would otherwise erase 68% of their frequency penalty!
+                let rarity_ac = if is_rare_embedded {
+                    entry.log_prob + 4.5
+                } else {
+                    0.0
+                };
                 push_lattice_edge(
                     &mut edges[start],
                     end,
                     text,
                     TokenLang::English,
                     entry.log_prob + en_ac,
-                    en_ac,
+                    en_ac + rarity_ac,
                     true,
                     false,
+                    None,
                 );
             } else if memory.has_english_word(slice_low) {
                 let collides = !strong_en && is_clean_pinyin_sequence(slice_low);
@@ -1456,16 +1561,18 @@ fn add_english_edges(
                     en_ac,
                     true,
                     false,
+                    None,
                 );
             }
         }
 
-        // Allow a direct OOV English/code tail edge ONLY for genuine code identifiers
-        // (uppercase / code punctuation) or short single English-like OOV words (e.g. `github`),
-        // with length-scaled cost so a lowercase mixed-pinyin blob (`ibianyouhenduohaiou`,
-        // `pythonxieyigejiaoben`) NEVER swallows a Chinese sentence in one flat `-2.6` hop!
+        // Allow a direct OOV English/code tail edge ONLY for explicit code identifiers
+        // (uppercase or code punctuation like `CamelCase`, `foo_bar`, `v1.0`, `std::vec`).
+        // Never fabricate OOV lowercase English tokens from arbitrary non-dictionary tails
+        // (which turns mixed jianpin/pinyin like `woainbb`, `taishuailebb`, `zhegeapiyoubug`
+        // into gibberish Latin blobs like `我 ainbb`, `他 ishuailebb`, `这个 apiyoubug`)!
         let tail_raw = &raw[start..n];
-        if tail_raw.len() >= 2 && !tail_raw.contains('\'') && looks_strongly_english_or_code(tail_raw) {
+        if tail_raw.len() >= 2 && !tail_raw.contains('\'') {
             let tail_has_code_shape = tail_raw.bytes().any(|b| {
                 b.is_ascii_uppercase() || matches!(b, b'_' | b'-' | b'.' | b'/' | b':' | b'@' | b'#')
             });
@@ -1480,18 +1587,7 @@ fn add_english_edges(
                     sc,
                     true,
                     false,
-                );
-            } else if tail_raw.len() <= 10 && en_trie.lookup_exact(&lower[start..n]).is_none() {
-                let oov_score = -3.8 - (tail_raw.len() as f32) * 0.45 + app_en_bonus;
-                push_lattice_edge(
-                    &mut edges[start],
-                    n,
-                    tail_raw.to_string(),
-                    TokenLang::English,
-                    oov_score,
-                    oov_score,
-                    true,
-                    false,
+                    None,
                 );
             }
         }
@@ -1516,6 +1612,7 @@ fn push_lattice_edge(
     acoustic_cost: f32,
     is_exact_full: bool,
     is_abbrev_or_tail: bool,
+    trailing_abbrev_start: Option<usize>,
 ) {
     if let Some(existing) = list.iter_mut().find(|e| e.end == end && e.text == text) {
         if base_score > existing.base_score {
@@ -1523,6 +1620,7 @@ fn push_lattice_edge(
             existing.acoustic_cost = acoustic_cost;
             existing.is_exact_full = is_exact_full;
             existing.is_abbrev_or_tail = is_abbrev_or_tail;
+            existing.trailing_abbrev_start = trailing_abbrev_start;
         }
         return;
     }
@@ -1534,6 +1632,7 @@ fn push_lattice_edge(
         acoustic_cost,
         is_exact_full,
         is_abbrev_or_tail,
+        trailing_abbrev_start,
     });
 }
 

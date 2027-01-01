@@ -55,55 +55,67 @@ impl PipeClient {
     }
 
     pub fn send(&mut self, req: &ClientRequest) -> Option<DaemonResponse> {
-        if self.handle.is_none() {
-            if let Some(until) = self.backoff_until {
-                if Instant::now() < until {
-                    return None;
-                }
-            }
-            if !self.connect() {
-                // Only attempt spawning daemon once per backoff window, and never sleep long
-                // on the host app's UI thread.
-                if self.consecutive_failures == 0 {
-                    self.try_spawn_daemon();
-                    for _ in 0..3 {
-                        std::thread::sleep(Duration::from_millis(12));
-                        if self.connect() {
-                            break;
+        let frame = req.encode().ok()?;
+        let had_existing = self.handle.is_some();
+        for attempt in 0..2 {
+            if self.handle.is_none() {
+                if attempt == 0 {
+                    if let Some(until) = self.backoff_until {
+                        if Instant::now() < until {
+                            return None;
                         }
                     }
                 }
-                if self.handle.is_none() {
+                if !self.connect() {
+                    // Only attempt spawning daemon once per backoff window, and never sleep long
+                    // on the host app's UI thread.
+                    if self.consecutive_failures == 0 {
+                        self.try_spawn_daemon();
+                        for _ in 0..3 {
+                            std::thread::sleep(Duration::from_millis(12));
+                            if self.connect() {
+                                break;
+                            }
+                        }
+                    }
+                    if self.handle.is_none() {
+                        self.record_failure();
+                        return None;
+                    }
+                }
+            }
+            let h = self.handle?;
+            let ev = self.io_event?;
+            if write_all_overlapped(h, ev, &frame, WRITE_TIMEOUT_MS).is_err() {
+                self.disconnect();
+                if attempt == 0 && had_existing {
+                    continue;
+                }
+                self.record_failure();
+                return None;
+            }
+            let mut reader = OverlappedReader {
+                handle: h,
+                event: ev,
+                timeout_ms: READ_TIMEOUT_MS,
+            };
+            match DaemonResponse::decode(&mut reader) {
+                Ok(resp) => {
+                    self.consecutive_failures = 0;
+                    self.backoff_until = None;
+                    return Some(resp);
+                }
+                Err(_) => {
+                    self.disconnect();
+                    if attempt == 0 && had_existing {
+                        continue;
+                    }
                     self.record_failure();
                     return None;
                 }
             }
         }
-        let h = self.handle?;
-        let ev = self.io_event?;
-        let frame = req.encode().ok()?;
-        if write_all_overlapped(h, ev, &frame, WRITE_TIMEOUT_MS).is_err() {
-            self.disconnect();
-            self.record_failure();
-            return None;
-        }
-        let mut reader = OverlappedReader {
-            handle: h,
-            event: ev,
-            timeout_ms: READ_TIMEOUT_MS,
-        };
-        match DaemonResponse::decode(&mut reader) {
-            Ok(resp) => {
-                self.consecutive_failures = 0;
-                self.backoff_until = None;
-                Some(resp)
-            }
-            Err(_) => {
-                self.disconnect();
-                self.record_failure();
-                None
-            }
-        }
+        None
     }
 
     fn record_failure(&mut self) {

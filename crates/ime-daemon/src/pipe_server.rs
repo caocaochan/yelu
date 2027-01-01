@@ -1164,10 +1164,16 @@ pub fn ban_active_candidate_slot(
     shared: &Arc<Mutex<SharedDaemonState>>,
     popup_model: &Arc<Mutex<PopupModel>>,
     slot: usize,
+    fallback_text: &str,
 ) -> bool {
     let outcome = {
         let mut st = lock_or_recover(shared);
         let outcome = st.engine.handle_key(KeyInput::BanSlot(slot));
+        // If focus loss reset the active composition while the context menu was open,
+        // `BanSlot(slot)` won't see the candidate anymore — still ban `fallback_text` directly!
+        if !fallback_text.is_empty() && !st.engine.memory.is_banned(fallback_text) {
+            st.engine.memory.ban_candidate(fallback_text);
+        }
         st.save_memory_now();
         outcome
     };

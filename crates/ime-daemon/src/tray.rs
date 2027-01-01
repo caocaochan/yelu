@@ -6,23 +6,29 @@
 
 use std::process::Command;
 use std::sync::atomic::{AtomicIsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Once};
 use std::thread;
 
 use ime_core::memory::PersonalMemory;
 use ime_core::predictor::PredictionSensitivity;
 use ime_core::script::ScriptMode;
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+use windows::Win32::UI::Input::KeyboardAndMouse::SetActiveWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    GetCursorPos, GetWindowLongPtrW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW,
-    SetForegroundWindow, SetWindowLongPtrW, TrackPopupMenuEx, CREATESTRUCTW, GWLP_USERDATA, HMENU,
-    IDYES, MB_DEFBUTTON2, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_YESNO, MENU_ITEM_FLAGS,
-    MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CANCELMODE, WM_CREATE,
-    WM_NULL, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    AppendMenuW, BringWindowToTop, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
+    DestroyWindow, FindWindowW, GetCursorPos, GetForegroundWindow, GetSystemMetrics,
+    GetWindowLongPtrW, GetWindowThreadProcessId, IsWindow, MessageBoxW, PostMessageW,
+    PostQuitMessage, RegisterClassExW, SetForegroundWindow, SetLayeredWindowAttributes,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenuEx, CREATESTRUCTW, GWLP_USERDATA,
+    HMENU, HWND_TOPMOST, IDYES, LWA_ALPHA, MB_DEFBUTTON2, MB_ICONINFORMATION, MB_ICONWARNING,
+    MB_OK, MB_YESNO, MENU_ITEM_FLAGS, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING,
+    MF_UNCHECKED, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CANCELMODE, WM_CREATE, WM_NULL, WNDCLASSEXW,
+    WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::pipe_server::{
@@ -37,8 +43,155 @@ use crate::updater::{
 pub const WM_SHOW_IME_MENU: u32 = WM_APP + 12;
 const WM_EXIT_DAEMON: u32 = WM_APP + 13;
 
-/// Tracks any currently-open popup menu helper window so a second right-click dismisses the first.
+/// Tracks any currently-open popup menu helper window so a second right-click cleanly closes it.
 static ACTIVE_MENU_HWND: AtomicIsize = AtomicIsize::new(0);
+static POPUP_OWNER_CLASS_ONCE: Once = Once::new();
+
+fn ensure_popup_owner_class() {
+    POPUP_OWNER_CLASS_ONCE.call_once(|| unsafe {
+        if let Ok(hinstance) = GetModuleHandleW(None) {
+            let popup_wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(popup_owner_wnd_proc),
+                hInstance: hinstance.into(),
+                lpszClassName: w!("YeluPopupOwnerClass"),
+                ..Default::default()
+            };
+            RegisterClassExW(&popup_wc);
+        }
+    });
+}
+
+/// Dismiss any currently-open Win32 popup menu and wait briefly for its `TrackPopupMenuEx`
+/// modal loop to unwind so Windows doesn't reject our next `TrackPopupMenuEx` call.
+pub(crate) unsafe fn cancel_active_menu_and_wait() {
+    let old = ACTIVE_MENU_HWND.load(Ordering::Acquire);
+    if old != 0 {
+        let old_hwnd = HWND(old as *mut _);
+        unsafe {
+            let _ = PostMessageW(old_hwnd, WM_CANCELMODE, WPARAM(0), LPARAM(0));
+            let _ = PostMessageW(old_hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+            for _ in 0..15 {
+                if ACTIVE_MENU_HWND.load(Ordering::Acquire) != old || !IsWindow(old_hwnd).as_bool() {
+                    break;
+                }
+                thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+    }
+}
+
+pub(crate) fn register_active_menu(owner: HWND) -> isize {
+    let raw = owner.0 as isize;
+    let prev = ACTIVE_MENU_HWND.swap(raw, Ordering::AcqRel);
+    if prev != 0 && prev != raw {
+        unsafe {
+            let _ = PostMessageW(HWND(prev as *mut _), WM_CANCELMODE, WPARAM(0), LPARAM(0));
+            let _ = PostMessageW(HWND(prev as *mut _), WM_NULL, WPARAM(0), LPARAM(0));
+        }
+    }
+    raw
+}
+
+pub(crate) fn unregister_active_menu(raw: isize) {
+    let _ = ACTIVE_MENU_HWND.compare_exchange(raw, 0, Ordering::AcqRel, Ordering::Acquire);
+}
+
+/// Create an invisible (1x1 alpha=0) yet visible-to-Win32 topmost owner window for `TrackPopupMenuEx`.
+/// Using a shown layered 1x1 window instead of a hidden 0x0 window ensures `SetForegroundWindow`
+/// and Windows 11 menu activation/dismissal behave reliably across Electron/Chromium/UWP apps.
+pub(crate) unsafe fn create_popup_owner_window(
+    title: PCWSTR,
+    x: i32,
+    y: i32,
+) -> windows::core::Result<HWND> {
+    ensure_popup_owner_class();
+    let hinstance = unsafe { GetModuleHandleW(None)? };
+    let owner = unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED,
+            w!("YeluPopupOwnerClass"),
+            title,
+            WS_POPUP,
+            x,
+            y,
+            1,
+            1,
+            None,
+            None,
+            hinstance,
+            None,
+        )?
+    };
+    unsafe {
+        let _ = SetLayeredWindowAttributes(owner, COLORREF(0), 0, LWA_ALPHA);
+        let _ = ShowWindow(owner, SW_SHOW);
+        let _ = SetWindowPos(
+            owner,
+            HWND_TOPMOST,
+            x,
+            y,
+            1,
+            1,
+            SWP_SHOWWINDOW,
+        );
+    }
+    Ok(owner)
+}
+
+/// Reliably bring `hwnd` to foreground even when `ime-daemon.exe` does not currently hold
+/// the Windows foreground activation lock (e.g. right-clicking a `WS_EX_NOACTIVATE` candidate
+/// popup or right-clicking the taskbar icon while `Shell_TrayWnd` / Electron holds focus).
+pub(crate) unsafe fn force_foreground_window(hwnd: HWND, topmost: bool) {
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        if topmost {
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            );
+        }
+        if SetForegroundWindow(hwnd).as_bool() && GetForegroundWindow() == hwnd {
+            return;
+        }
+
+        let cur_tid = GetCurrentThreadId();
+        let try_attach = |target: HWND| -> bool {
+            if target.0.is_null() || target == hwnd {
+                return false;
+            }
+            let target_tid = GetWindowThreadProcessId(target, None);
+            if target_tid == 0 || target_tid == cur_tid {
+                return false;
+            }
+            let attached = AttachThreadInput(cur_tid, target_tid, true).as_bool();
+            let _ = BringWindowToTop(hwnd);
+            let _ = SetForegroundWindow(hwnd);
+            let _ = SetActiveWindow(hwnd);
+            if attached {
+                let _ = AttachThreadInput(cur_tid, target_tid, false);
+            }
+            GetForegroundWindow() == hwnd
+        };
+
+        let fg = GetForegroundWindow();
+        if try_attach(fg) {
+            return;
+        }
+        if let Ok(tray_wnd) = FindWindowW(w!("Shell_TrayWnd"), None) {
+            if try_attach(tray_wnd) {
+                return;
+            }
+        }
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
 
 // Menu command IDs
 const CMD_OPEN_SETTINGS: usize = 2000;
@@ -118,17 +271,10 @@ impl TrayIcon {
             lpszClassName: class_name,
             ..Default::default()
         };
-        let popup_wc = WNDCLASSEXW {
-            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            lpfnWndProc: Some(popup_owner_wnd_proc),
-            hInstance: hinstance.into(),
-            lpszClassName: w!("YeluPopupOwnerClass"),
-            ..Default::default()
-        };
         unsafe {
             RegisterClassExW(&wc);
-            RegisterClassExW(&popup_wc);
         }
+        ensure_popup_owner_class();
 
         let state_ptr = Box::into_raw(Box::new(TrayState {
             shared,
@@ -200,13 +346,6 @@ unsafe fn append_checked(menu: HMENU, checked: bool, id: usize, label: PCWSTR) {
 }
 
 unsafe fn spawn_popup_menu_thread(main_hwnd: HWND, state: &TrayState, anchor: (i32, i32)) {
-    let old = ACTIVE_MENU_HWND.load(Ordering::Acquire);
-    if old != 0 {
-        unsafe {
-            let _ = PostMessageW(HWND(old as *mut _), WM_CANCELMODE, WPARAM(0), LPARAM(0));
-        }
-    }
-
     let cloned = TrayState {
         shared: state.shared.clone(),
         popup_model: state.popup_model.clone(),
@@ -219,46 +358,37 @@ unsafe fn spawn_popup_menu_thread(main_hwnd: HWND, state: &TrayState, anchor: (i
     let _ = thread::Builder::new()
         .name("yelu-ime-menu".into())
         .spawn(move || unsafe {
-            let Ok(hinstance) = GetModuleHandleW(None) else {
-                return;
-            };
+            cancel_active_menu_and_wait();
+
             let mut pt = POINT::default();
-            if anchor.0 != 0 || anchor.1 != 0 {
+            let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+            let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+            let anchor_valid = (anchor.0 != 0 || anchor.1 != 0)
+                && anchor.0 >= vx
+                && anchor.0 < vx + vw
+                && anchor.1 >= vy
+                && anchor.1 < vy + vh;
+            if anchor_valid {
                 pt.x = anchor.0;
                 pt.y = anchor.1;
             } else {
                 let _ = GetCursorPos(&mut pt);
             }
-            let Ok(owner) = CreateWindowExW(
-                WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
-                w!("YeluPopupOwnerClass"),
-                w!("夜录 (Yelu) Menu"),
-                WS_POPUP,
-                pt.x,
-                pt.y,
-                0,
-                0,
-                None,
-                None,
-                hinstance,
-                None,
-            ) else {
+
+            let Ok(owner) = create_popup_owner_window(w!("夜录 (Yelu) Menu"), pt.x, pt.y) else {
                 return;
             };
 
-            let raw = owner.0 as isize;
-            let prev = ACTIVE_MENU_HWND.swap(raw, Ordering::AcqRel);
-            if prev != 0 && prev != raw {
-                let _ = PostMessageW(HWND(prev as *mut _), WM_CANCELMODE, WPARAM(0), LPARAM(0));
-            }
-
+            let raw = register_active_menu(owner);
             let chosen_cmd = show_tray_menu(owner, &cloned, pt);
-
-            let _ = ACTIVE_MENU_HWND.compare_exchange(raw, 0, Ordering::AcqRel, Ordering::Acquire);
-            if chosen_cmd != 0 {
-                handle_tray_command(owner, HWND(main_raw as *mut _), &cloned, chosen_cmd);
-            }
             let _ = DestroyWindow(owner);
+            unregister_active_menu(raw);
+
+            if chosen_cmd != 0 {
+                handle_tray_command(HWND(main_raw as *mut _), HWND(main_raw as *mut _), &cloned, chosen_cmd);
+            }
         });
 }
 
@@ -533,9 +663,10 @@ unsafe fn show_tray_menu(owner: HWND, state: &TrayState, pt: POINT) -> usize {
         let _ = AppendMenuW(root, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(root, MF_STRING, CMD_EXIT, w!("Exit 夜录 (Yelu)"));
 
-        // KB 135788: activate our topmost tool window first so TrackPopupMenuEx takes focus cleanly
-        // and dismisses immediately when clicking anywhere outside!
-        let _ = SetForegroundWindow(owner);
+        // KB 135788 + Windows 11 foreground handoff: ensure our visible layered topmost owner
+        // window owns foreground before TrackPopupMenuEx so the menu ALWAYS appears on top and
+        // dismisses cleanly on outside clicks (across VS Code, T3 Code, Electron, and UWP apps).
+        force_foreground_window(owner, true);
         let flags = TPM_RETURNCMD | TPM_NONOTIFY | TPM_BOTTOMALIGN | TPM_LEFTALIGN | TPM_RIGHTBUTTON;
         let cmd = TrackPopupMenuEx(root, flags.0, pt.x, pt.y, owner, None);
         let _ = PostMessageW(owner, WM_NULL, WPARAM(0), LPARAM(0));

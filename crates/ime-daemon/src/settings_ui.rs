@@ -47,8 +47,8 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
     GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, KillTimer, LoadCursorW, MessageBoxW,
-    MoveWindow, PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow,
-    SetTimer, SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage, CREATESTRUCTW,
+    MoveWindow, PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor, SetTimer,
+    SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage, CREATESTRUCTW,
     CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL, GWLP_USERDATA, HTCLIENT, IDC_ARROW, IDC_HAND, IDYES,
     MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO, MSG, SW_HIDE, SW_RESTORE, SW_SHOW, WM_CLOSE,
     WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN,
@@ -164,7 +164,7 @@ pub fn open_settings_window(
         let hwnd = HWND(existing as *mut _);
         unsafe {
             let _ = ShowWindow(hwnd, SW_RESTORE);
-            let _ = SetForegroundWindow(hwnd);
+            crate::tray::force_foreground_window(hwnd, false);
         }
         return;
     }
@@ -287,7 +287,7 @@ fn run_settings_window_loop(
         let _ = MoveWindow(hwnd, 160, 100, phys_w, phys_h, false);
         apply_titlebar_theme(hwnd, dark);
         let _ = ShowWindow(hwnd, SW_SHOW);
-        let _ = SetForegroundWindow(hwnd);
+        crate::tray::force_foreground_window(hwnd, false);
         let _ = SetTimer(hwnd, UPDATE_POLL_TIMER_ID, 600, None);
 
         let mut msg = MSG::default();

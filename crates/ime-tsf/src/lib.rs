@@ -2858,18 +2858,19 @@ impl ITfLangBarItemButton_Impl for LingTypeLangBarButton_Impl {
             click.0, pt.x, pt.y
         ));
         if click == TF_LBI_CLK_RIGHT {
-            let (mut x, mut y) = (pt.x, pt.y);
-            if x == 0 && y == 0 {
-                let mut cur = POINT::default();
-                if unsafe { GetCursorPos(&mut cur) }.is_ok() {
-                    x = cur.x;
-                    y = cur.y;
-                } else if !prcarea.is_null() {
-                    let r = unsafe { *prcarea };
-                    x = r.left;
-                    y = r.top;
-                }
-            }
+            // Prefer exact current physical cursor position on screen (Windows 11's taskbar
+            // LangBar button can pass `(0, 0)` or stale/scaled coordinates in `pt`).
+            let mut cur = POINT::default();
+            let (x, y) = if unsafe { GetCursorPos(&mut cur) }.is_ok() {
+                (cur.x, cur.y)
+            } else if pt.x != 0 || pt.y != 0 {
+                (pt.x, pt.y)
+            } else if !prcarea.is_null() {
+                let r = unsafe { *prcarea };
+                (r.left, r.top)
+            } else {
+                (0, 0)
+            };
             // Grant foreground activation rights to `ime-daemon.exe` so its TrackPopupMenuEx
             // can take focus cleanly and dismiss when clicking outside!
             unsafe {

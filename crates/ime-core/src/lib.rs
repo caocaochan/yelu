@@ -2245,4 +2245,102 @@ mod tests {
         engine.memory.unban_candidate("测试词");
         assert!(engine.memory.list_banned().is_empty());
     }
+
+    #[test]
+    fn weird_oov_latin_and_mid_syllable_english_never_beat_chinese() {
+        let mut engine = ImeEngine::with_builtin_seed(EngineConfig::default());
+        engine.zh_lexicon.insert("wo'ai'ni", "我爱你", -1.4);
+        engine.zh_lexicon.insert("bao'bei", "宝贝", -1.6);
+        engine.zh_lexicon.insert("ba'ba", "爸爸", -1.6);
+        engine.zh_lexicon.insert("xie'xie'ni", "谢谢你", -1.4);
+        engine.zh_lexicon.insert("lai'le", "来了", -1.5);
+        engine.zh_lexicon.insert("ta'shi", "他是", -1.4);
+        engine.zh_lexicon.insert("wo'de", "我的", -1.2);
+        engine.zh_lexicon.insert("li'liang", "力量", -1.6);
+        engine.zh_lexicon.insert("ma'ma", "妈妈", -1.5);
+        engine.zh_lexicon.insert("dang'ran", "当然", -1.4);
+        engine.en_trie.insert("ill", -5.31);
+        engine.en_trie.insert("hill", -5.50);
+        engine.en_trie.insert("dell", -8.12);
+        engine.en_trie.insert("ll", -5.61);
+        engine.en_trie.insert("mm", -4.46);
+        engine.en_trie.insert("dr", -4.80);
+        engine.set_app_context(AppContext::Chat, false);
+
+        // Even after repeatedly committing `wo` -> `我`, `woainbb` must NOT fabricate `我 ainbb`.
+        for _ in 0..4 {
+            let _ = type_word(&mut engine, "wo");
+            let _ = engine.handle_key(KeyInput::Space);
+        }
+        engine.reset_context();
+        let cands = engine.decode_stateless("woainbb", &[]);
+        assert_eq!(
+            cands.first().map(|c| c.text.as_str()),
+            Some("我爱你宝贝"),
+            "woainbb should rank 我爱你宝贝 #1, not OOV Latin: {:?}",
+            cands.iter().take(5).map(|c| &c.text).collect::<Vec<_>>()
+        );
+        assert!(
+            !cands
+                .iter()
+                .any(|c| c.text != "woainbb" && c.text.contains("ainbb")),
+            "OOV lowercase blob `ainbb` must never be fabricated as an English token: {:?}",
+            cands.iter().map(|c| &c.text).collect::<Vec<_>>()
+        );
+
+        // Mid-syllable InitialAbbrev must not rip `ni` or `shi` to attach `ill` / `hill` / `ll`.
+        let xiexienill = engine.decode_stateless("xiexienill", &[]);
+        assert!(
+            matches!(
+                xiexienill.first().map(|c| c.text.as_str()),
+                Some("谢谢你来了" | "谢谢你力量")
+            ),
+            "xiexienill must not rip `ni` into `谢谢你 ill`: {:?}",
+            xiexienill.iter().take(5).map(|c| &c.text).collect::<Vec<_>>()
+        );
+        let tashill = engine.decode_stateless("tashill", &[]);
+        assert!(
+            matches!(
+                tashill.first().map(|c| c.text.as_str()),
+                Some("他是来了" | "他是力量")
+            ),
+            "tashill must not rank `他是 ll` / `他是 ill` / `他是 hill` #1: {:?}",
+            tashill.iter().take(5).map(|c| &c.text).collect::<Vec<_>>()
+        );
+
+        // Rare embedded English word `dell` must not beat `我的力量` in Chat.
+        let wodell = engine.decode_stateless("wodell", &[]);
+        assert!(
+            matches!(
+                wodell.first().map(|c| c.text.as_str()),
+                Some("我的力量" | "我的来了")
+            ),
+            "wodell must rank Chinese #1 over `我 dell`: {:?}",
+            wodell.iter().take(5).map(|c| &c.text).collect::<Vec<_>>()
+        );
+
+        // Standalone 2-letter consonant-only jianpin must beat subtitle-noise English entries (`mm`, `ll`, `dr`).
+        assert_eq!(engine.decode_stateless("mm", &[])[0].text, "妈妈");
+        assert!(matches!(
+            engine.decode_stateless("ll", &[])[0].text.as_str(),
+            "来了" | "力量"
+        ));
+        assert_eq!(engine.decode_stateless("dr", &[])[0].text, "当然");
+
+        // Genuine mixed ZH+EN code-switching and code identifiers must remain intact.
+        engine.set_app_context(AppContext::Code, false);
+        assert_eq!(
+            engine.decode_stateless("zhegeapiyoubug", &[])[0].text,
+            "这个 API 有 bug"
+        );
+        assert_eq!(
+            engine.decode_stateless("zhegebugzenmefix", &[])[0].text,
+            "这个 bug 怎么 fix"
+        );
+        assert_eq!(
+            engine.decode_stateless("wogangpushleyigecommit", &[])[0].text,
+            "我刚 push 了一个 commit"
+        );
+        assert_eq!(engine.decode_stateless("CamelCase", &[])[0].text, "CamelCase");
+    }
 }

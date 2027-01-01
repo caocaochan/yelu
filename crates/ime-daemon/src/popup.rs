@@ -66,12 +66,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     GetClientRect, GetCursorPos, GetWindowLongPtrW, KillTimer, LoadCursorW, PostMessageW,
-    RegisterClassExW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, TrackPopupMenuEx, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTCLIENT,
+    RegisterClassExW, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TrackPopupMenuEx, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTCLIENT,
     HWND_TOPMOST, IDC_ARROW, IDC_HAND, MF_SEPARATOR, MF_STRING, SWP_NOACTIVATE, SW_HIDE,
     SW_SHOWNOACTIVATE, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN,
     WM_APP, WM_CREATE, WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_MOUSEACTIVATE,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NULL, WM_PAINT, WM_RBUTTONDOWN, WM_SETCURSOR,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NULL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
     WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_POPUP,
 };
@@ -573,27 +573,19 @@ fn spawn_candidate_context_menu(
     let _ = thread::Builder::new()
         .name("yelu-cand-ctx".into())
         .spawn(move || unsafe {
-            let Ok(hinstance) = GetModuleHandleW(None) else {
-                return;
-            };
-            let Ok(owner) = CreateWindowExW(
-                WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
-                w!("YeluPopupOwnerClass"),
+            crate::tray::cancel_active_menu_and_wait();
+
+            let Ok(owner) = crate::tray::create_popup_owner_window(
                 w!("Yelu Candidate Menu"),
-                WS_POPUP,
                 screen_pt.x,
                 screen_pt.y,
-                0,
-                0,
-                None,
-                None,
-                hinstance,
-                None,
             ) else {
                 return;
             };
+            let raw = crate::tray::register_active_menu(owner);
             let Ok(menu) = CreatePopupMenu() else {
                 let _ = DestroyWindow(owner);
+                crate::tray::unregister_active_menu(raw);
                 return;
             };
 
@@ -616,17 +608,18 @@ fn spawn_candidate_context_menu(
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(menu, MF_STRING, 3, w!("Settings & Dictionary..."));
 
-            let _ = SetForegroundWindow(owner);
+            crate::tray::force_foreground_window(owner, true);
             let flags = TPM_RETURNCMD | TPM_NONOTIFY | TPM_TOPALIGN | TPM_LEFTALIGN | TPM_RIGHTBUTTON;
             let cmd = TrackPopupMenuEx(menu, flags.0, screen_pt.x, screen_pt.y, owner, None);
             let _ = PostMessageW(owner, WM_NULL, WPARAM(0), LPARAM(0));
             let _ = DestroyMenu(menu);
             let _ = DestroyWindow(owner);
+            crate::tray::unregister_active_menu(raw);
 
             match cmd.0 {
                 1 => copy_text_to_clipboard(&cand_text),
                 2 => {
-                    if ban_active_candidate_slot(&shared, &model, slot) {
+                    if ban_active_candidate_slot(&shared, &model, slot, &cand_text) {
                         let _ = PostMessageW(
                             HWND(popup_raw as *mut _),
                             WM_IME_UPDATE_UI,
@@ -833,7 +826,8 @@ unsafe extern "system" fn popup_wnd_proc(
             }
             LRESULT(0)
         }
-        WM_RBUTTONDOWN => {
+        WM_RBUTTONDOWN => LRESULT(0),
+        WM_RBUTTONUP => {
             let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut PopupState;
             if !ptr.is_null() {
                 let state = unsafe { &mut *ptr };
