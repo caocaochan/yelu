@@ -8,6 +8,7 @@
 
 mod pipe_server;
 mod popup;
+mod settings_ui;
 mod tray;
 mod updater;
 
@@ -33,21 +34,23 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::pipe_server::{
-    apply_settings_json, lock_or_recover, parse_input_behavior_settings_json,
-    parse_updater_settings_json, serialize_settings_json, spawn_pipe_server, SharedDaemonState,
+    apply_settings_json, lock_or_recover, parse_english_apps_json,
+    parse_input_behavior_settings_json, parse_updater_settings_json, persist_current_settings,
+    spawn_pipe_server, SharedDaemonState,
 };
 use crate::popup::{load_private_fallback_fonts, CandidatePopup, PopupModel};
+use crate::settings_ui::open_settings_window;
 use crate::tray::TrayIcon;
 use crate::updater::UpdateManager;
 
 fn main() {
     let args: Vec<String> = env::args().collect();
     let preview_mode = args.iter().any(|a| a == "--preview");
+    let open_settings_on_start = args.iter().any(|a| a == "--settings");
 
-    // Single-instance guard (skipped only in --preview mode) scoped to Protocol v2 so duplicate
-    // spawns never create duplicate instances AND upgraded v2 daemons never collide with legacy v1!
-    let _single_instance_mutex = if !preview_mode {
-        let h = unsafe { CreateMutexW(None, false, w!("Local\\YeluImeDaemonMutexV2")) };
+    // Single-instance guard (skipped only in --preview / --settings standalone inspection modes)
+    let _single_instance_mutex = if !preview_mode && !open_settings_on_start {
+        let h = unsafe { CreateMutexW(None, false, w!("Local\\YeluImeDaemonMutexV3")) };
         if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
             return;
         }
@@ -88,6 +91,7 @@ fn main() {
     let mut last_notified_version: Option<String> = None;
     let mut shift_toggle = true;
     let mut default_en_in_code = false;
+    let mut english_apps: Vec<String> = Vec::new();
     let settings_path = data_dir.join("settings.json");
     let last_settings_mtime = std::fs::metadata(&settings_path)
         .ok()
@@ -100,6 +104,7 @@ fn main() {
         let (st, dec) = parse_input_behavior_settings_json(&json);
         shift_toggle = st;
         default_en_in_code = dec;
+        english_apps = parse_english_apps_json(&json);
     }
 
     let mem_path = data_dir.join("personal.ime-mem");
@@ -130,20 +135,8 @@ fn main() {
         last_notified_version: last_notified_version.clone(),
         shift_toggle,
         default_en_in_code,
+        english_apps,
     }));
-    let popup = CandidatePopup::create(popup_model.clone(), shared.clone())
-        .expect("failed to create Direct2D Acrylic candidate popup");
-
-    let hwnd_raw = popup.hwnd().0 as usize;
-    let notify_ui: Arc<dyn Fn() + Send + Sync> = Arc::new(move || unsafe {
-        let hwnd = windows::Win32::Foundation::HWND(hwnd_raw as *mut _);
-        let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-            hwnd,
-            popup::WM_IME_UPDATE_UI,
-            windows::Win32::Foundation::WPARAM(0),
-            windows::Win32::Foundation::LPARAM(0),
-        );
-    });
 
     let shared_for_upd = shared.clone();
     let pm_for_upd = popup_model.clone();
@@ -151,33 +144,46 @@ fn main() {
         auto_check_updates,
         last_notified_version,
         Arc::new(move |ver: &str| {
-            let mut st = lock_or_recover(&shared_for_upd);
-            st.last_notified_version = Some(ver.to_string());
-            let pm = lock_or_recover(&pm_for_upd);
-            let json = serialize_settings_json(
-                &st.engine,
-                &pm,
-                st.auto_check_updates,
-                st.last_notified_version.as_deref(),
-                st.shift_toggle,
-                st.default_en_in_code,
-            );
-            drop(pm);
-            if let Some(parent) = st.settings_path.parent() {
-                let _ = std::fs::create_dir_all(parent);
+            {
+                let mut st = lock_or_recover(&shared_for_upd);
+                st.last_notified_version = Some(ver.to_string());
             }
-            if std::fs::write(&st.settings_path, json).is_ok() {
-                st.last_settings_mtime = std::fs::metadata(&st.settings_path)
-                    .ok()
-                    .and_then(|m| m.modified().ok());
-            }
+            persist_current_settings(&shared_for_upd, &pm_for_upd);
         }),
     );
+
+    let popup_hwnd_holder: Arc<Mutex<usize>> = Arc::new(Mutex::new(0));
+    let hwnd_holder_notify = popup_hwnd_holder.clone();
+    let notify_ui: Arc<dyn Fn() + Send + Sync> = Arc::new(move || unsafe {
+        let raw = *lock_or_recover(&hwnd_holder_notify);
+        if raw != 0 {
+            let hwnd = windows::Win32::Foundation::HWND(raw as *mut _);
+            let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                hwnd,
+                popup::WM_IME_UPDATE_UI,
+                windows::Win32::Foundation::WPARAM(0),
+                windows::Win32::Foundation::LPARAM(0),
+            );
+        }
+    });
+
+    let open_settings: Arc<dyn Fn() + Send + Sync> = {
+        let sh = shared.clone();
+        let pm = popup_model.clone();
+        let nu = notify_ui.clone();
+        let up = updater.clone();
+        Arc::new(move || open_settings_window(sh.clone(), pm.clone(), nu.clone(), up.clone()))
+    };
+
+    let popup = CandidatePopup::create(popup_model.clone(), shared.clone(), open_settings.clone())
+        .expect("failed to create Direct2D Acrylic candidate popup");
+    *lock_or_recover(&popup_hwnd_holder) = popup.hwnd().0 as usize;
 
     let tray = TrayIcon::create(
         shared.clone(),
         popup_model.clone(),
         notify_ui.clone(),
+        open_settings.clone(),
         updater.clone(),
     )
     .ok();
@@ -197,11 +203,17 @@ fn main() {
         }
     });
 
-    if !preview_mode {
+    if !preview_mode && !open_settings_on_start {
         updater.start_background_loop();
     }
 
-    spawn_pipe_server(shared.clone(), popup_model.clone(), notify_ui, show_menu);
+    spawn_pipe_server(
+        shared.clone(),
+        popup_model.clone(),
+        notify_ui,
+        show_menu,
+        open_settings.clone(),
+    );
 
     // Load the full binary dictionary + INT8 neural model off the main/pipe thread so
     // first keystrokes never stall while booting, then swap them into the engine under
@@ -247,35 +259,54 @@ fn main() {
     }
 
     if preview_mode {
-        // Show a live sample of the Windows 11 Acrylic + Direct2D candidate popup right away!
+        // Show a live sample of the upgraded Windows 11 Acrylic + Direct2D candidate popup right away!
         let mut pm = lock_or_recover(&popup_model);
         pm.visible = true;
         pm.caret_x = 240;
         pm.caret_y = 220;
-        pm.preedit = "biang'biang'mian".into();
+        pm.preedit = "我men'biang'biang'mian".into();
+        pm.locked_prefix_chars = 1;
+        pm.preedit_cursor_chars = 9;
+        pm.total_pages = 4;
         pm.prediction_mode = false;
         pm.candidates = vec![
             CandidateView {
                 text: "𰻞𰻞面".into(),
-                hint: String::new(),
+                hint: "U+30EDE".into(),
                 is_prediction: false,
                 is_english: false,
             },
             CandidateView {
-                text: "我们明天去公司".into(),
-                hint: String::new(),
+                text: "😊".into(),
+                hint: "表情".into(),
                 is_prediction: false,
                 is_english: false,
             },
             CandidateView {
-                text: "这个 bug 怎么 fix".into(),
+                text: "commit".into(),
                 hint: String::new(),
+                is_prediction: false,
+                is_english: true,
+            },
+            CandidateView {
+                text: "2027年1月1日".into(),
+                hint: "日期".into(),
+                is_prediction: false,
+                is_english: false,
+            },
+            CandidateView {
+                text: "一百二十三".into(),
+                hint: "数字".into(),
                 is_prediction: false,
                 is_english: false,
             },
         ];
         drop(pm);
         popup.notify_update();
+    }
+
+    if open_settings_on_start {
+        open_settings();
     }
 
     // Standard Win32 STA message pump

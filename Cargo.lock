@@ -4,18 +4,18 @@ version = 4
 
 [[package]]
 name = "ime-cli"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "ime-core",
 ]
 
 [[package]]
 name = "ime-core"
-version = "0.9.0"
+version = "0.10.0"
 
 [[package]]
 name = "ime-daemon"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "ime-core",
  "ime-ipc",
@@ -24,11 +24,11 @@ dependencies = [
 
 [[package]]
 name = "ime-ipc"
-version = "0.9.0"
+version = "0.10.0"
 
 [[package]]
 name = "ime-reg"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "ime-ipc",
  "windows",
@@ -36,7 +36,7 @@ dependencies = [
 
 [[package]]
 name = "ime-tsf"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "ime-ipc",
  "windows",

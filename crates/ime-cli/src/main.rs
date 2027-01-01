@@ -521,6 +521,8 @@ fn run_interactive_playground(
         commit: None,
         preedit: String::new(),
         preedit_cursor_chars: 0,
+        locked_prefix_chars: 0,
+        inline_text: None,
         ghost_preview: None,
         prediction_mode: false,
         page_index: 0,

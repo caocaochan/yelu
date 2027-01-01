@@ -14,9 +14,9 @@ Sibling project to [**夜读 (Yedu)**](https://github.com/caocaochan/hanstat).
 - **Seamless Chinese ↔ English Typing:** Joint bilingual lattice lets you type mixed sentences like `zhegebugzenmefix` → `这个 bug 怎么 fix` without switching modes, and **`Ctrl+Space`** toggles pure English passthrough (`中` ↔ `英`) anytime while staying selected.
 - **Proactive Post-Commit Prediction (Auto-联想):** Automatically suggests logical Chinese next words right after you commit, with continuous `Tab` / `1`–`5` / click chaining across up to 24 tokens of context — while staying completely silent during pure English typing.
 - **Fragment-by-Fragment Selection & Keystroke Forgiveness:** Pick either the full sentence (`#1`) or clean left-to-right word/character fragments with 1-key `Backspace` undo, full `jianpin` support (`wsndls` → `我是你的老师`, `wbzdwznl` → `我不知道我在哪里`), and transposition/QWERTY typo recovery (`womne` → `我们`, `shenem` → `什么`, `wimen` → `我们`).
-- **Full Unicode CJK Ext A–J Coverage:** Includes rare characters like `biangbiangmian` → `𰻞𰻞面`, direct `uXXXX` hex code lookup (`u30ede` → `𰻞`), Simplified / Traditional / Both script modes, and bundled Plangothic fallback fonts.
-- **Fast 3-Layer Personal Learning:** Adapts immediately on commit with skip/backspace demotion, `Ctrl+Del` candidate banning, per-app profiles, and local persistence in `%APPDATA%\Yelu`.
-- **Native Windows 11 UI — Zero Bloat:** Thin x64 + 32-bit WoW64 TSF COM DLL (`ime_tsf.dll`), Direct2D + DirectWrite + Windows 11 Acrylic candidate popup, mouse-clickable candidates & pager, and a native right-click system tray menu (no Electron, no WebView2).
+- **Full Unicode CJK Ext A–J & Expressive Input:** Includes rare characters like `biangbiangmian` → `𰻞𰻞面`, direct `uXXXX` hex code lookup (`u30ede` → `𰻞` with `U+30EDE` badge), `v`-mode Chinese & financial numerals/symbols (`v123` → `一百二十三`/`壹佰贰拾叁`, `v`/`vs`/`va`/`vg`/`vu`/`ve`), dynamic date/time/weekday (`rq`/`sj`/`xq`), opt-in inline emoji (`kaixin` → `😊`), Simplified / Traditional (with optional `「」` corner quotes) / Both script modes, and bundled Plangothic fallback fonts.
+- **Fast 3-Layer Personal Learning:** Adapts immediately on commit with skip/backspace demotion, `Ctrl+Del` / right-click candidate banning, per-app profiles (including customizable English-default apps), and local persistence in `%APPDATA%\Yelu`.
+- **Native Windows 11 UI — Zero Bloat:** Thin x64 + 32-bit WoW64 TSF COM DLL (`ime_tsf.dll`), Direct2D + DirectWrite + Windows 11 Acrylic candidate popup (5–9 candidates/page, mouse-clickable pills, wheel paging, right-click Copy/Ban menu, optional inline candidate preview, color-coded fading Mode HUD), native right-click taskbar menu, and a lightweight native Direct2D **Settings, Live Appearance Preview & Personal Dictionary Manager** window (no Electron, no WebView2).
 
 ## Download
 
@@ -26,15 +26,16 @@ Download the latest Windows installer (`Yelu-Setup-*.exe`) from [**Releases**](h
 
 | Shortcut | Action |
 | --- | --- |
-| `Space` / `1`–`5` / Click | Commit highlighted / numbered candidate or fragment |
-| `Left` / `Right` | Move candidate highlight across items and pages |
-| `Up` / `Down` / `-` / `=` / `PageUp` / `PageDown` | Flip candidate pages |
-| `Tab` | Accept `#1` proactive prediction (chains continuously) |
+| `Space` / `1`–`9` / Click | Commit highlighted / numbered candidate or fragment |
+| `Arrow Keys` / Mouse Wheel | Navigate candidates & flip pages (adapts to Horizontal/Vertical layout) |
+| `-` / `=` / `PageUp` / `PageDown` | Flip candidate pages |
+| `Tab` | Accept highlighted proactive prediction (chains continuously) |
 | `Shift` (tap) / `Ctrl+Space` | Toggle Chinese IME ↔ English passthrough (`中` ↔ `英`) |
 | `Ctrl+.` | Toggle Smart Chinese Punctuation (`。` ↔ `.`) |
 | `Ctrl+Left` / `Ctrl+Right` / `Home` / `End` / `Delete` | Move cursor & edit inside active preedit buffer |
 | `Ctrl+Shift+P` | Quick-toggle proactive Auto-联想 |
-| `Ctrl+Del` | Permanently ban the highlighted candidate |
+| `Ctrl+Del` / Right-Click | Permanently ban the highlighted/clicked candidate (unban in Settings → Dictionary) |
+| `uXXXX` / `v` / `v123` / `rq` / `sj` / `xq` | Unicode hex lookup, symbols & Chinese numerals, dynamic date/time/weekday |
 | `Enter` | Commit raw ASCII text literally |
 | `Backspace` | Delete last key (or undo last locked fragment in 1 keystroke) |
 

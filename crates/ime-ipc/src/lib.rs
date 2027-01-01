@@ -4,7 +4,7 @@
 
 use std::io::{self, Read, Write};
 
-pub const PROTOCOL_VERSION: u16 = 2;
+pub const PROTOCOL_VERSION: u16 = 3;
 pub const DEFAULT_PIPE_NAME: &str = r"\\.\pipe\CustomZhEnImeV1";
 pub const APP_NAME: &str = "Yelu";
 pub const IME_DISPLAY_NAME: &str = "夜录 (Yelu) 中文输入法";
@@ -12,7 +12,7 @@ pub const IME_DISPLAY_NAME: &str = "夜录 (Yelu) 中文输入法";
 /// Per-Windows-session Named Pipe path so Fast User Switching / multi-session RDP users
 /// are strictly isolated from each other's keystrokes, personal memory, and popups.
 pub fn session_pipe_name(ts_session_id: u32) -> String {
-    format!(r"\\.\pipe\YeluImeV1_S{ts_session_id}")
+    format!(r"\\.\pipe\YeluImeV3_S{ts_session_id}")
 }
 
 /// Return the current process's Windows Terminal Services session ID (0 on non-Windows).
@@ -82,6 +82,7 @@ pub enum MessageKind {
     ToggleSmartPunct = 14,
     ShowModeHud = 15,
     Config = 16,
+    OpenSettings = 17,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,6 +133,7 @@ pub enum ClientRequest {
         session_id: u64,
         label: String,
     },
+    OpenSettings,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -149,12 +151,15 @@ pub enum DaemonResponse {
         smart_punctuation: bool,
         shift_toggle: bool,
         default_en_in_code: bool,
+        auto_english_for_app: bool,
+        inline_preview: bool,
     },
     Action {
         consumed: bool,
         commit_text: Option<String>,
         preedit: String,
         preedit_cursor_chars: u32,
+        inline_text: Option<String>,
         ghost_preview: Option<String>,
         prediction_mode: bool,
         smart_punctuation: bool,
@@ -261,6 +266,9 @@ impl ClientRequest {
                 payload.push(MessageKind::ShowModeHud as u8);
                 payload.extend_from_slice(&session_id.to_le_bytes());
                 write_str(&mut payload, label)?;
+            }
+            ClientRequest::OpenSettings => {
+                payload.push(MessageKind::OpenSettings as u8);
             }
         }
 
@@ -396,6 +404,7 @@ impl ClientRequest {
                     label,
                 })
             }
+            17 => Ok(ClientRequest::OpenSettings),
             other => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("unknown request tag {other}"),
@@ -413,11 +422,15 @@ impl DaemonResponse {
                 smart_punctuation,
                 shift_toggle,
                 default_en_in_code,
+                auto_english_for_app,
+                inline_preview,
             } => {
                 payload.push(MessageKind::Config as u8);
                 let flags = u8::from(*smart_punctuation)
                     | (u8::from(*shift_toggle) << 1)
-                    | (u8::from(*default_en_in_code) << 2);
+                    | (u8::from(*default_en_in_code) << 2)
+                    | (u8::from(*auto_english_for_app) << 3)
+                    | (u8::from(*inline_preview) << 4);
                 payload.push(flags);
             }
             DaemonResponse::Action {
@@ -425,6 +438,7 @@ impl DaemonResponse {
                 commit_text,
                 preedit,
                 preedit_cursor_chars,
+                inline_text,
                 ghost_preview,
                 prediction_mode,
                 smart_punctuation,
@@ -435,13 +449,17 @@ impl DaemonResponse {
                     | (u8::from(commit_text.is_some()) << 1)
                     | (u8::from(ghost_preview.is_some()) << 2)
                     | (u8::from(*prediction_mode) << 3)
-                    | (u8::from(*smart_punctuation) << 4);
+                    | (u8::from(*smart_punctuation) << 4)
+                    | (u8::from(inline_text.is_some()) << 5);
                 payload.push(flags);
                 if let Some(commit) = commit_text {
                     write_str(&mut payload, commit)?;
                 }
                 write_str(&mut payload, preedit)?;
                 payload.extend_from_slice(&preedit_cursor_chars.to_le_bytes());
+                if let Some(inline) = inline_text {
+                    write_str(&mut payload, inline)?;
+                }
                 if let Some(ghost) = ghost_preview {
                     write_str(&mut payload, ghost)?;
                 }
@@ -491,6 +509,8 @@ impl DaemonResponse {
                     smart_punctuation: (f & 1) != 0,
                     shift_toggle: (f & 2) != 0,
                     default_en_in_code: (f & 4) != 0,
+                    auto_english_for_app: (f & 8) != 0,
+                    inline_preview: (f & 16) != 0,
                 })
             }
             6 => {
@@ -502,6 +522,7 @@ impl DaemonResponse {
                 let has_ghost = (f & 4) != 0;
                 let prediction_mode = (f & 8) != 0;
                 let smart_punctuation = (f & 16) != 0;
+                let has_inline = (f & 32) != 0;
                 let commit_text = if has_commit {
                     Some(read_str(&mut cur)?)
                 } else {
@@ -511,6 +532,11 @@ impl DaemonResponse {
                 let mut cur_buf = [0u8; 4];
                 cur.read_exact(&mut cur_buf)?;
                 let preedit_cursor_chars = u32::from_le_bytes(cur_buf);
+                let inline_text = if has_inline {
+                    Some(read_str(&mut cur)?)
+                } else {
+                    None
+                };
                 let ghost_preview = if has_ghost {
                     Some(read_str(&mut cur)?)
                 } else {
@@ -537,6 +563,7 @@ impl DaemonResponse {
                     commit_text,
                     preedit,
                     preedit_cursor_chars,
+                    inline_text,
                     ghost_preview,
                     prediction_mode,
                     smart_punctuation,
@@ -616,7 +643,12 @@ mod tests {
             hud,
             ClientRequest::decode(&mut io::Cursor::new(hud.encode().unwrap())).unwrap()
         );
-        assert_eq!(session_pipe_name(2), r"\\.\pipe\YeluImeV1_S2");
+        let os = ClientRequest::OpenSettings;
+        assert_eq!(
+            os,
+            ClientRequest::decode(&mut io::Cursor::new(os.encode().unwrap())).unwrap()
+        );
+        assert_eq!(session_pipe_name(2), r"\\.\pipe\YeluImeV3_S2");
     }
 
     #[test]
@@ -626,6 +658,7 @@ mod tests {
             commit_text: Some("你好".into()),
             preedit: "wo'men".into(),
             preedit_cursor_chars: 3,
+            inline_text: Some("我们".into()),
             ghost_preview: Some("吗".into()),
             prediction_mode: true,
             smart_punctuation: true,
@@ -644,6 +677,8 @@ mod tests {
             smart_punctuation: false,
             shift_toggle: true,
             default_en_in_code: true,
+            auto_english_for_app: true,
+            inline_preview: true,
         };
         assert_eq!(
             cfg,

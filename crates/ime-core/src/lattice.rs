@@ -6,6 +6,7 @@
 
 use std::collections::HashSet;
 
+use crate::expressive::{lookup_datetime, lookup_emoji, lookup_v_mode, now_local};
 use crate::lm::LanguageModel;
 use crate::memory::{AppContext, PersonalMemory};
 use crate::pinyin::{
@@ -28,6 +29,7 @@ pub enum TokenLang {
 #[derive(Debug, Clone)]
 pub struct DecodedCandidate {
     pub text: String,
+    pub hint: String,
     pub tokens: Vec<String>,
     pub score: f32,
     pub lang: TokenLang,
@@ -42,6 +44,8 @@ pub struct DecoderConfig {
     pub smart_spacing: bool,
     pub script_mode: ScriptMode,
     pub fuzzy: FuzzyConfig,
+    pub emoji_candidates: bool,
+    pub expressive_helpers: bool,
 }
 
 impl Default for DecoderConfig {
@@ -52,6 +56,8 @@ impl Default for DecoderConfig {
             smart_spacing: true,
             script_mode: ScriptMode::Simplified,
             fuzzy: FuzzyConfig::default(),
+            emoji_candidates: true,
+            expressive_helpers: true,
         }
     }
 }
@@ -196,6 +202,7 @@ pub fn decode_bilingual_lattice<M: LanguageModel>(
                 let lang = classify_text_lang(pred_text);
                 candidates.push(DecodedCandidate {
                     text: pred_text.clone(),
+                    hint: String::new(),
                     tokens: vec![pred_text.clone()],
                     score: *pred_score + 1.2,
                     lang,
@@ -231,6 +238,7 @@ pub fn decode_bilingual_lattice<M: LanguageModel>(
         let lang = aggregate_lang(&state.langs);
         candidates.push(DecodedCandidate {
             text: joined,
+            hint: String::new(),
             tokens: state.tokens.clone(),
             score: state.score,
             lang,
@@ -269,6 +277,7 @@ pub fn decode_bilingual_lattice<M: LanguageModel>(
                 + memory.score_candidate(prev2, prev1, &text, app);
             candidates.push(DecodedCandidate {
                 text: text.clone(),
+                hint: String::new(),
                 tokens: vec![text],
                 score,
                 lang: TokenLang::English,
@@ -284,12 +293,35 @@ pub fn decode_bilingual_lattice<M: LanguageModel>(
         if seen.insert(s.clone()) {
             candidates.push(DecodedCandidate {
                 text: s.clone(),
+                hint: format!("U+{:04X}", ch as u32),
                 tokens: vec![s],
                 score: 12.0,
                 lang: classify_text_lang(&ch.to_string()),
                 consumed_bytes: n,
                 is_prediction: false,
             });
+        }
+    }
+
+    // `v`-mode special input: Chinese numerals (`v123`, `v3.14`), circled numbers, symbols, math, Greek, arrows, emoji!
+    let mut is_v_special = false;
+    if cfg.expressive_helpers {
+        let v_items = lookup_v_mode(&lower);
+        if !v_items.is_empty() {
+            is_v_special = true;
+            for (i, item) in v_items.into_iter().enumerate() {
+                if !memory.is_banned(&item.text) && seen.insert(item.text.clone()) {
+                    candidates.push(DecodedCandidate {
+                        text: item.text.clone(),
+                        hint: item.hint,
+                        tokens: vec![item.text],
+                        score: 11.5 - (i as f32) * 0.04,
+                        lang: TokenLang::Chinese,
+                        consumed_bytes: n,
+                        is_prediction: false,
+                    });
+                }
+            }
         }
     }
 
@@ -313,6 +345,7 @@ pub fn decode_bilingual_lattice<M: LanguageModel>(
                 seen.insert(word.clone());
                 candidates.push(DecodedCandidate {
                     text: word.clone(),
+                    hint: String::new(),
                     tokens: vec![word],
                     score: override_score,
                     lang,
@@ -348,6 +381,7 @@ pub fn decode_bilingual_lattice<M: LanguageModel>(
         };
         candidates.push(DecodedCandidate {
             text: raw.to_string(),
+            hint: String::new(),
             tokens: vec![raw.to_string()],
             score: raw_score,
             lang: TokenLang::English,
@@ -447,6 +481,7 @@ pub fn decode_bilingual_lattice<M: LanguageModel>(
                     };
                     tail_entries.push(DecodedCandidate {
                         text: entry.text.clone(),
+                        hint: String::new(),
                         tokens: vec![entry.text.clone()],
                         score,
                         lang: TokenLang::Chinese,
@@ -510,6 +545,7 @@ pub fn decode_bilingual_lattice<M: LanguageModel>(
                         if allow_partial(w) && seen_set.insert(w.to_string()) {
                             out.push(DecodedCandidate {
                                 text: w.to_string(),
+                                hint: String::new(),
                                 tokens: vec![w.to_string()],
                                 score: sc,
                                 lang: TokenLang::Chinese,
@@ -576,6 +612,7 @@ pub fn decode_bilingual_lattice<M: LanguageModel>(
                             let lang = classify_text_lang(&joined);
                             primary_partials.push(DecodedCandidate {
                                 text: joined,
+                                hint: String::new(),
                                 tokens: prefix_tokens,
                                 score: top_full.score,
                                 lang,
@@ -611,6 +648,7 @@ pub fn decode_bilingual_lattice<M: LanguageModel>(
                             let lang = aggregate_lang(&st.langs);
                             primary_partials.push(DecodedCandidate {
                                 text: joined,
+                                hint: String::new(),
                                 tokens: st.tokens,
                                 score: st.score,
                                 lang,
@@ -643,6 +681,7 @@ pub fn decode_bilingual_lattice<M: LanguageModel>(
                             if seen.insert(etext.to_string()) {
                                 primary_partials.push(DecodedCandidate {
                                     text: etext.to_string(),
+                                    hint: String::new(),
                                     tokens: vec![etext.to_string()],
                                     score: elp,
                                     lang: TokenLang::Chinese,
@@ -671,6 +710,7 @@ pub fn decode_bilingual_lattice<M: LanguageModel>(
                         if allow_partial(&joined) && seen.insert(joined.clone()) {
                             alt_first_words.push(DecodedCandidate {
                                 text: joined,
+                                hint: String::new(),
                                 tokens: st.tokens,
                                 score: st.score,
                                 lang: aggregate_lang(&st.langs),
@@ -711,6 +751,7 @@ pub fn decode_bilingual_lattice<M: LanguageModel>(
                         {
                             alt_first_words.push(DecodedCandidate {
                                 text: etext.clone(),
+                                hint: String::new(),
                                 tokens: vec![etext],
                                 score: elp,
                                 lang: TokenLang::Chinese,
@@ -802,6 +843,48 @@ pub fn decode_bilingual_lattice<M: LanguageModel>(
                     candidates.extend(alt_first_chars);
                     candidates.extend(tail);
                 }
+            }
+        }
+    }
+
+    // Inject secondary expressive candidates (dynamic date/time/weekday & inline emoji)
+    // right after slot #1 so normal Chinese words NEVER lose #1!
+    if !is_v_special && !strong_en {
+        let mut extras: Vec<DecodedCandidate> = Vec::new();
+        if cfg.expressive_helpers {
+            for item in lookup_datetime(&lower, now_local()) {
+                if !memory.is_banned(&item.text) && seen.insert(item.text.clone()) {
+                    extras.push(DecodedCandidate {
+                        text: item.text.clone(),
+                        hint: item.hint,
+                        tokens: vec![item.text],
+                        score: 0.0,
+                        lang: TokenLang::Chinese,
+                        consumed_bytes: n,
+                        is_prediction: false,
+                    });
+                }
+            }
+        }
+        if cfg.emoji_candidates && app != AppContext::Code {
+            for item in lookup_emoji(&lower) {
+                if !memory.is_banned(&item.text) && seen.insert(item.text.clone()) {
+                    extras.push(DecodedCandidate {
+                        text: item.text.clone(),
+                        hint: item.hint,
+                        tokens: vec![item.text],
+                        score: 0.0,
+                        lang: TokenLang::Chinese,
+                        consumed_bytes: n,
+                        is_prediction: false,
+                    });
+                }
+            }
+        }
+        if !extras.is_empty() {
+            let insert_at = 1.min(candidates.len());
+            for (offset, item) in extras.into_iter().enumerate() {
+                candidates.insert(insert_at + offset, item);
             }
         }
     }

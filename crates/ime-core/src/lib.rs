@@ -4,6 +4,7 @@
 //! auto-prediction (Auto-联想), and instant 3-layer personal learning.
 
 pub mod dict_bin;
+pub mod expressive;
 pub mod lattice;
 pub mod lexicon;
 pub mod lm;
@@ -33,6 +34,8 @@ pub struct EngineConfig {
     pub decoder: DecoderConfig,
     pub prediction: PredictionConfig,
     pub smart_punctuation: bool,
+    pub traditional_corner_quotes: bool,
+    pub inline_preview: bool,
     pub context_window_tokens: usize,
     pub page_size: usize,
 }
@@ -43,6 +46,8 @@ impl Default for EngineConfig {
             decoder: DecoderConfig::default(),
             prediction: PredictionConfig::default(),
             smart_punctuation: true,
+            traditional_corner_quotes: true,
+            inline_preview: false,
             context_window_tokens: 24,
             page_size: 5,
         }
@@ -76,8 +81,10 @@ pub enum KeyInput {
     CursorHome,
     CursorEnd,
     Delete,
-    /// Explicitly ban/forget candidate at 0-based index on the current page (`Ctrl+Del`).
+    /// Explicitly ban/forget candidate at 0-based index on the current page (`Ctrl+Del`; 0 = highlighted).
     BanCandidate(usize),
+    /// Explicitly ban/forget exact 0-based slot on the current page (right-click context menu).
+    BanSlot(usize),
     /// Quick-toggle proactive post-commit auto-prediction (`Ctrl+Shift+P`).
     ToggleProactivePrediction,
 }
@@ -92,6 +99,11 @@ pub struct EngineOutcome {
     pub preedit: String,
     /// Character offset of the editing caret inside `preedit` (for mid-buffer editing).
     pub preedit_cursor_chars: usize,
+    /// Number of leading characters in `preedit` that belong to locked Chinese prefix segments.
+    pub locked_prefix_chars: usize,
+    /// Optional inline top/highlighted candidate text to display underlined inside the host app
+    /// when `EngineConfig::inline_preview` is enabled.
+    pub inline_text: Option<String>,
     /// Optional inline ghost continuation preview (used in Proactive Prediction mode).
     pub ghost_preview: Option<String>,
     /// `true` when displaying post-commit proactive predictions (0 new chars typed).
@@ -354,10 +366,10 @@ impl ImeEngine {
         let mut sq_open = false;
         for ch in line.chars() {
             match ch {
-                '“' => dq_open = true,
-                '”' => dq_open = false,
-                '‘' => sq_open = true,
-                '’' => sq_open = false,
+                '“' | '「' => dq_open = true,
+                '”' | '」' => dq_open = false,
+                '‘' | '『' => sq_open = true,
+                '’' | '』' => sq_open = false,
                 _ => {}
             }
         }
@@ -518,7 +530,13 @@ impl ImeEngine {
                     || (c == '_'
                         && (self.app_context == AppContext::Code
                             || crate::pinyin::looks_strongly_english_or_code(&self.raw_buffer)))
-                    || (c.is_ascii_digit() && is_unicode_hex_prefix(&self.raw_buffer)) =>
+                    || (c.is_ascii_digit()
+                        && (is_unicode_hex_prefix(&self.raw_buffer)
+                            || crate::expressive::is_v_mode_prefix(&self.raw_buffer)))
+                    || (c == '.'
+                        && crate::expressive::is_v_mode_prefix(&self.raw_buffer)
+                        && self.raw_buffer.len() >= 2
+                        && !self.raw_buffer.contains('.')) =>
             {
                 self.just_partial_committed = false;
                 let pos = self.cursor_byte.min(self.raw_buffer.len());
@@ -527,7 +545,11 @@ impl ImeEngine {
                 self.recompute_candidates();
                 self.current_outcome(true, None)
             }
-            KeyInput::Digit(d) if (0..=9).contains(&d) && is_unicode_hex_prefix(&self.raw_buffer) => {
+            KeyInput::Digit(d)
+                if (0..=9).contains(&d)
+                    && (is_unicode_hex_prefix(&self.raw_buffer)
+                        || crate::expressive::is_v_mode_prefix(&self.raw_buffer)) =>
+            {
                 self.just_partial_committed = false;
                 let pos = self.cursor_byte.min(self.raw_buffer.len());
                 let ch = (b'0' + d) as char;
@@ -741,16 +763,44 @@ impl ImeEngine {
                 }
                 self.current_outcome(true, None)
             }
+            KeyInput::BanSlot(slot) => {
+                let abs = self.page_index * self.config.page_size.max(1) + slot;
+                if let Some(c) = self.candidates.get(abs).cloned() {
+                    self.memory.ban_candidate(&c.text);
+                    self.recompute_candidates();
+                }
+                self.current_outcome(true, None)
+            }
             KeyInput::ToggleProactivePrediction => unreachable!(),
         }
     }
 
     fn handle_key_prediction_mode(&mut self, key: KeyInput) -> EngineOutcome {
         match key {
-            // Tab accepts #1 proactive prediction AND immediately chains into the next prediction!
+            // Tab accepts the currently highlighted proactive prediction (default #1) AND chains!
             KeyInput::Tab => {
-                let commit = self.accept_prediction_at(0);
+                let idx = self
+                    .selected_in_page
+                    .min(self.active_predictions.len().saturating_sub(1));
+                let commit = self.accept_prediction_at(idx);
                 self.current_outcome(true, commit)
+            }
+            // Arrow keys move highlight across proactive predictions so Tab or Ctrl+Del acts on it!
+            KeyInput::SelectNext => {
+                if !self.active_predictions.is_empty() {
+                    self.selected_in_page = (self.selected_in_page + 1) % self.active_predictions.len();
+                }
+                self.current_outcome(true, None)
+            }
+            KeyInput::SelectPrev => {
+                if !self.active_predictions.is_empty() {
+                    self.selected_in_page = if self.selected_in_page == 0 {
+                        self.active_predictions.len() - 1
+                    } else {
+                        self.selected_in_page - 1
+                    };
+                }
+                self.current_outcome(true, None)
             }
             // Digit 1..=5 accepts prediction #k and chains!
             KeyInput::Digit(d) => {
@@ -763,6 +813,7 @@ impl ImeEngine {
                 }
                 // Unmatched digit passes straight through to the app!
                 self.active_predictions.clear();
+                self.selected_in_page = 0;
                 self.passthrough()
             }
             // Mouse click on prediction pill #slot accepts & chains cleanly!
@@ -772,6 +823,7 @@ impl ImeEngine {
                     return self.current_outcome(true, commit);
                 }
                 self.active_predictions.clear();
+                self.selected_in_page = 0;
                 self.passthrough()
             }
             // Typing a letter smoothly transitions into normal conversion while filtering predictions!
@@ -782,9 +834,17 @@ impl ImeEngine {
                 self.active_predictions.clear();
                 self.current_outcome(true, None)
             }
-            // Ctrl+Del bans an annoying prediction immediately!
+            // Ctrl+Del bans the highlighted prediction immediately!
             KeyInput::BanCandidate(idx) => {
-                if let Some(p) = self.active_predictions.get(idx).cloned() {
+                let slot = if idx == 0 { self.selected_in_page } else { idx };
+                if let Some(p) = self.active_predictions.get(slot).cloned() {
+                    self.memory.ban_candidate(&p.text);
+                    self.refresh_proactive_predictions();
+                }
+                self.current_outcome(true, None)
+            }
+            KeyInput::BanSlot(slot) => {
+                if let Some(p) = self.active_predictions.get(slot).cloned() {
                     self.memory.ban_candidate(&p.text);
                     self.refresh_proactive_predictions();
                 }
@@ -793,6 +853,7 @@ impl ImeEngine {
             // Escape dismisses the prediction popup cleanly.
             KeyInput::Escape => {
                 self.active_predictions.clear();
+                self.selected_in_page = 0;
                 self.current_outcome(true, None)
             }
             // Backspace dismisses predictions, records negative signal if user is erasing last commit,
@@ -833,8 +894,6 @@ impl ImeEngine {
             }
             KeyInput::PageNext
             | KeyInput::PagePrev
-            | KeyInput::SelectNext
-            | KeyInput::SelectPrev
             | KeyInput::CursorLeft
             | KeyInput::CursorRight
             | KeyInput::CursorHome
@@ -842,6 +901,7 @@ impl ImeEngine {
             | KeyInput::Delete
             | KeyInput::Char(_) => {
                 self.active_predictions.clear();
+                self.selected_in_page = 0;
                 self.passthrough()
             }
             KeyInput::ToggleProactivePrediction => unreachable!(),
@@ -1096,6 +1156,7 @@ impl ImeEngine {
             }
         }
         self.active_predictions = preds;
+        self.selected_in_page = 0;
     }
 
     fn format_with_boundary_spacing(&self, next_text: &str) -> String {
@@ -1154,18 +1215,22 @@ impl ImeEngine {
             '$' => "￥".to_string(),
             '"' => {
                 self.double_quote_open = !self.double_quote_open;
+                let corner = self.config.traditional_corner_quotes
+                    && self.config.decoder.script_mode == script::ScriptMode::Traditional;
                 if self.double_quote_open {
-                    "“".to_string()
+                    if corner { "「" } else { "“" }.to_string()
                 } else {
-                    "”".to_string()
+                    if corner { "」" } else { "”" }.to_string()
                 }
             }
             '\'' => {
                 self.single_quote_open = !self.single_quote_open;
+                let corner = self.config.traditional_corner_quotes
+                    && self.config.decoder.script_mode == script::ScriptMode::Traditional;
                 if self.single_quote_open {
-                    "‘".to_string()
+                    if corner { "『" } else { "‘" }.to_string()
                 } else {
-                    "’".to_string()
+                    if corner { "』" } else { "’" }.to_string()
                 }
             }
             _ => c.to_string(),
@@ -1197,6 +1262,8 @@ impl ImeEngine {
             commit: None,
             preedit: String::new(),
             preedit_cursor_chars: 0,
+            locked_prefix_chars: 0,
+            inline_text: None,
             ghost_preview: None,
             prediction_mode: false,
             page_index: 0,
@@ -1208,33 +1275,48 @@ impl ImeEngine {
 
     fn current_outcome(&self, consumed: bool, commit: Option<String>) -> EngineOutcome {
         if self.is_composing() {
-            let ps = self.config.page_size.max(1);
+            let ps = self.config.page_size.clamp(1, 9);
             let total_pages = self.candidates.len().div_ceil(ps);
             let start = (self.page_index * ps).min(self.candidates.len());
             let end = (start + ps).min(self.candidates.len());
             let visible_len = end.saturating_sub(start);
+            let selected_index = self.selected_in_page.min(visible_len.saturating_sub(1));
             let locked = self.locked_prefix_text();
+            let locked_prefix_chars = locked.chars().count();
             let formatted_raw = format_preedit(&self.raw_buffer);
             let preedit = format!("{locked}{formatted_raw}");
             // Map `self.cursor_byte` in `raw_buffer` to character offset in `preedit`.
             let raw_cursor_chars = map_raw_byte_to_formatted_chars(&self.raw_buffer, &formatted_raw, self.cursor_byte);
-            let preedit_cursor_chars = locked.chars().count() + raw_cursor_chars;
+            let preedit_cursor_chars = locked_prefix_chars + raw_cursor_chars;
+            let page_cands = self.candidates[start..end].to_vec();
+            let inline_text = if self.config.inline_preview {
+                page_cands
+                    .get(selected_index)
+                    .map(|c| format!("{locked}{}", c.text))
+            } else {
+                None
+            };
             EngineOutcome {
                 consumed,
                 commit,
                 preedit,
                 preedit_cursor_chars,
+                locked_prefix_chars,
+                inline_text,
                 ghost_preview: None,
                 prediction_mode: false,
                 page_index: self.page_index,
-                selected_index: self.selected_in_page.min(visible_len.saturating_sub(1)),
+                selected_index,
                 total_pages,
-                candidates: self.candidates[start..end].to_vec(),
+                candidates: page_cands,
             }
         } else if !self.active_predictions.is_empty() {
+            let sel = self
+                .selected_in_page
+                .min(self.active_predictions.len().saturating_sub(1));
             let ghost_preview = if self.config.prediction.style == PredictionStyle::InlineGhostAndStrip
             {
-                self.active_predictions.first().map(|p| p.text.clone())
+                self.active_predictions.get(sel).map(|p| p.text.clone())
             } else {
                 None
             };
@@ -1243,6 +1325,7 @@ impl ImeEngine {
                 .iter()
                 .map(|p| DecodedCandidate {
                     text: p.text.clone(),
+                    hint: String::new(),
                     tokens: p.tokens.clone(),
                     score: p.confidence,
                     lang: p.lang,
@@ -1255,10 +1338,12 @@ impl ImeEngine {
                 commit,
                 preedit: String::new(),
                 preedit_cursor_chars: 0,
+                locked_prefix_chars: 0,
+                inline_text: None,
                 ghost_preview,
                 prediction_mode: true,
                 page_index: 0,
-                selected_index: 0,
+                selected_index: sel,
                 total_pages: 1,
                 candidates,
             }
@@ -1268,6 +1353,8 @@ impl ImeEngine {
                 commit,
                 preedit: String::new(),
                 preedit_cursor_chars: 0,
+                locked_prefix_chars: 0,
+                inline_text: None,
                 ghost_preview: None,
                 prediction_mode: false,
                 page_index: 0,
@@ -1318,7 +1405,7 @@ pub fn is_cjk_or_zh_punct(c: char) -> bool {
     is_cjk(c)
         || matches!(
             c,
-            '。' | '，' | '？' | '！' | '：' | '；' | '（' | '）' | '【' | '】' | '《' | '》' | '、' | '“' | '”' | '‘' | '’' | '…' | '—' | '￥'
+            '。' | '，' | '？' | '！' | '：' | '；' | '（' | '）' | '【' | '】' | '《' | '》' | '、' | '“' | '”' | '‘' | '’' | '「' | '」' | '『' | '』' | '…' | '—' | '￥'
         )
 }
 
@@ -2094,5 +2181,68 @@ mod tests {
         assert_eq!(engine.raw_buffer(), "women");
         assert_eq!(out.candidates.first().map(|c| c.text.as_str()), Some("我们"));
         assert!(out.preedit_cursor_chars <= out.preedit.chars().count());
+    }
+
+    #[test]
+    fn expressive_v_mode_emoji_corner_quotes_inline_preview_and_prediction_nav() {
+        let mut engine = ImeEngine::with_builtin_seed(EngineConfig::default());
+        engine.config.inline_preview = true;
+        engine.config.page_size = 7;
+
+        // Inline preview shows top candidate text while preedit stays segmented pinyin.
+        let mut out = type_word(&mut engine, "women");
+        assert_eq!(out.preedit, "wo'men");
+        assert_eq!(out.inline_text.as_deref(), Some("我们"));
+
+        // Commit `我们` -> enter proactive prediction mode -> arrow navigation moves highlight!
+        let committed = engine.handle_key(KeyInput::Space);
+        assert_eq!(committed.commit.as_deref(), Some("我们"));
+        if committed.prediction_mode && committed.candidates.len() >= 2 {
+            let moved = engine.handle_key(KeyInput::SelectNext);
+            assert!(moved.prediction_mode);
+            assert_eq!(moved.selected_index, 1);
+            let second_text = moved.candidates[1].text.clone();
+            let accepted = engine.handle_key(KeyInput::Tab);
+            assert_eq!(accepted.commit.as_deref(), Some(second_text.as_str()));
+        }
+
+        // `v123` numeral mode
+        engine.reset_context();
+        let _ = engine.handle_key(KeyInput::Char('v'));
+        let _ = engine.handle_key(KeyInput::Digit(1));
+        let _ = engine.handle_key(KeyInput::Digit(2));
+        out = engine.handle_key(KeyInput::Digit(3));
+        assert_eq!(out.candidates.first().map(|c| c.text.as_str()), Some("一百二十三"));
+        assert_eq!(out.candidates.first().map(|c| c.hint.as_str()), Some("数字"));
+        assert!(out.candidates.iter().any(|c| c.text == "壹佰贰拾叁"));
+
+        // Emoji secondary candidate never steals #1 from real Chinese words
+        engine.reset_context();
+        engine.zh_lexicon.insert("kai'xin", "开心", -1.2);
+        out = type_word(&mut engine, "kaixin");
+        assert_eq!(out.candidates.first().map(|c| c.text.as_str()), Some("开心"));
+        assert!(out.candidates.iter().any(|c| c.text == "😊" && c.hint == "表情"));
+
+        // Traditional Chinese corner quotes (`「` / `」`)
+        engine.reset_context();
+        engine.config.decoder.script_mode = script::ScriptMode::Traditional;
+        engine.config.traditional_corner_quotes = true;
+        engine.set_app_context(AppContext::Chat, false);
+        let q1 = engine.handle_key(KeyInput::Char('"'));
+        let q2 = engine.handle_key(KeyInput::Char('"'));
+        assert_eq!(q1.commit.as_deref(), Some("「"));
+        assert_eq!(q2.commit.as_deref(), Some("」"));
+
+        // Personal memory management: teach, ban, list, unban, forget
+        engine.memory.teach_word("yl", "夜录");
+        assert!(engine
+            .memory
+            .list_custom_phrases(20)
+            .iter()
+            .any(|(py, w, _)| py == "yl" && w == "夜录"));
+        engine.memory.ban_candidate("测试词");
+        assert_eq!(engine.memory.list_banned(), vec!["测试词".to_string()]);
+        engine.memory.unban_candidate("测试词");
+        assert!(engine.memory.list_banned().is_empty());
     }
 }

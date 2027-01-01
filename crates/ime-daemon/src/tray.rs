@@ -25,8 +25,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_NULL, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
-use crate::pipe_server::{lock_or_recover, serialize_settings_json, SharedDaemonState};
-use crate::popup::{PopupFontSize, PopupLayout, PopupModel, PopupTheme};
+use crate::pipe_server::{
+    lock_or_recover, persist_current_settings, show_hud_toast, SharedDaemonState,
+};
+use crate::popup::{HudStyle, PopupFontSize, PopupLayout, PopupModel, PopupTheme};
 use crate::updater::{
     UpdateKind, UpdateManager, UpdateState, CURRENT_VERSION, WM_TRAY_UPDATE_EVENT,
 };
@@ -39,6 +41,7 @@ const WM_EXIT_DAEMON: u32 = WM_APP + 13;
 static ACTIVE_MENU_HWND: AtomicIsize = AtomicIsize::new(0);
 
 // Menu command IDs
+const CMD_OPEN_SETTINGS: usize = 2000;
 const CMD_SCRIPT_SIMPLIFIED: usize = 2001;
 const CMD_SCRIPT_TRADITIONAL: usize = 2002;
 const CMD_SCRIPT_BOTH: usize = 2003;
@@ -56,6 +59,10 @@ const CMD_THEME_LIGHT: usize = 2024;
 const CMD_FONT_SMALL: usize = 2025;
 const CMD_FONT_MEDIUM: usize = 2026;
 const CMD_FONT_LARGE: usize = 2027;
+const CMD_PAGE_5: usize = 2028;
+const CMD_PAGE_7: usize = 2029;
+const CMD_PAGE_9: usize = 2070;
+const CMD_INLINE_PREVIEW: usize = 2071;
 
 const CMD_FUZZY_Z_ZH: usize = 2030;
 const CMD_FUZZY_C_CH: usize = 2031;
@@ -83,6 +90,7 @@ struct TrayState {
     shared: Arc<Mutex<SharedDaemonState>>,
     popup_model: Arc<Mutex<PopupModel>>,
     notify_ui: Arc<dyn Fn() + Send + Sync>,
+    open_settings: Arc<dyn Fn() + Send + Sync>,
     updater: UpdateManager,
 }
 
@@ -98,6 +106,7 @@ impl TrayIcon {
         shared: Arc<Mutex<SharedDaemonState>>,
         popup_model: Arc<Mutex<PopupModel>>,
         notify_ui: Arc<dyn Fn() + Send + Sync>,
+        open_settings: Arc<dyn Fn() + Send + Sync>,
         updater: UpdateManager,
     ) -> windows::core::Result<Self> {
         let hinstance = unsafe { GetModuleHandleW(None)? };
@@ -125,6 +134,7 @@ impl TrayIcon {
             shared,
             popup_model,
             notify_ui,
+            open_settings,
             updater: updater.clone(),
         }));
 
@@ -201,6 +211,7 @@ unsafe fn spawn_popup_menu_thread(main_hwnd: HWND, state: &TrayState, anchor: (i
         shared: state.shared.clone(),
         popup_model: state.popup_model.clone(),
         notify_ui: state.notify_ui.clone(),
+        open_settings: state.open_settings.clone(),
         updater: state.updater.clone(),
     };
     let main_raw = main_hwnd.0 as usize;
@@ -265,6 +276,8 @@ unsafe fn show_tray_menu(owner: HWND, state: &TrayState, pt: POINT) -> usize {
         layout,
         theme,
         font_size,
+        page_size,
+        inline_preview,
     ) = {
         let st = lock_or_recover(&state.shared);
         let pm = lock_or_recover(&state.popup_model);
@@ -281,6 +294,8 @@ unsafe fn show_tray_menu(owner: HWND, state: &TrayState, pt: POINT) -> usize {
             pm.layout,
             pm.theme,
             pm.font_size,
+            st.engine.config.page_size.clamp(5, 9),
+            st.engine.config.inline_preview,
         )
     };
     let update_state = state.updater.state();
@@ -329,6 +344,13 @@ unsafe fn show_tray_menu(owner: HWND, state: &TrayState, pt: POINT) -> usize {
             _ => {}
         }
 
+        let _ = AppendMenuW(root, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(
+            root,
+            MF_STRING,
+            CMD_OPEN_SETTINGS,
+            w!("Settings & Dictionary..."),
+        );
         let _ = AppendMenuW(root, MF_SEPARATOR, 0, PCWSTR::null());
 
         // 1) Character Set submenu
@@ -441,6 +463,17 @@ unsafe fn show_tray_menu(owner: HWND, state: &TrayState, pt: POINT) -> usize {
                 CMD_FONT_LARGE,
                 w!("Font Size: Large"),
             );
+            let _ = AppendMenuW(sub_ui, MF_SEPARATOR, 0, PCWSTR::null());
+            append_checked(sub_ui, page_size == 5, CMD_PAGE_5, w!("Candidates / Page: 5"));
+            append_checked(sub_ui, page_size == 7, CMD_PAGE_7, w!("Candidates / Page: 7"));
+            append_checked(sub_ui, page_size == 9, CMD_PAGE_9, w!("Candidates / Page: 9"));
+            let _ = AppendMenuW(sub_ui, MF_SEPARATOR, 0, PCWSTR::null());
+            append_checked(
+                sub_ui,
+                inline_preview,
+                CMD_INLINE_PREVIEW,
+                w!("Inline Candidate Preview"),
+            );
             let _ = AppendMenuW(root, MF_POPUP, sub_ui.0 as usize, w!("Appearance"));
         }
 
@@ -512,25 +545,7 @@ unsafe fn show_tray_menu(owner: HWND, state: &TrayState, pt: POINT) -> usize {
 }
 
 fn persist_settings(state: &TrayState) {
-    let mut st = lock_or_recover(&state.shared);
-    let pm = lock_or_recover(&state.popup_model);
-    let json = serialize_settings_json(
-        &st.engine,
-        &pm,
-        st.auto_check_updates,
-        st.last_notified_version.as_deref(),
-        st.shift_toggle,
-        st.default_en_in_code,
-    );
-    drop(pm);
-    if let Some(parent) = st.settings_path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if std::fs::write(&st.settings_path, json).is_ok() {
-        st.last_settings_mtime = std::fs::metadata(&st.settings_path)
-            .ok()
-            .and_then(|m| m.modified().ok());
-    }
+    persist_current_settings(&state.shared, &state.popup_model);
 }
 
 fn handle_tray_command(hwnd: HWND, main_hwnd: HWND, state: &TrayState, cmd: usize) {
@@ -538,14 +553,21 @@ fn handle_tray_command(hwnd: HWND, main_hwnd: HWND, state: &TrayState, cmd: usiz
     let mut changed_ui = false;
 
     match cmd {
+        CMD_OPEN_SETTINGS => {
+            changed_settings = false;
+            (state.open_settings)();
+        }
         CMD_SCRIPT_SIMPLIFIED => {
             lock_or_recover(&state.shared).engine.config.decoder.script_mode = ScriptMode::Simplified;
+            show_hud_toast(&state.shared, &state.popup_model, &state.notify_ui, None, "简", HudStyle::Info);
         }
         CMD_SCRIPT_TRADITIONAL => {
             lock_or_recover(&state.shared).engine.config.decoder.script_mode = ScriptMode::Traditional;
+            show_hud_toast(&state.shared, &state.popup_model, &state.notify_ui, None, "繁", HudStyle::Info);
         }
         CMD_SCRIPT_BOTH => {
             lock_or_recover(&state.shared).engine.config.decoder.script_mode = ScriptMode::Both;
+            show_hud_toast(&state.shared, &state.popup_model, &state.notify_ui, None, "简繁", HudStyle::Info);
         }
         CMD_PRED_TOGGLE => {
             let mut st = lock_or_recover(&state.shared);
@@ -597,6 +619,20 @@ fn handle_tray_command(hwnd: HWND, main_hwnd: HWND, state: &TrayState, cmd: usiz
         CMD_FONT_LARGE => {
             lock_or_recover(&state.popup_model).font_size = PopupFontSize::Large;
             changed_ui = true;
+        }
+        CMD_PAGE_5 | CMD_PAGE_7 | CMD_PAGE_9 => {
+            let ps = match cmd {
+                CMD_PAGE_7 => 7,
+                CMD_PAGE_9 => 9,
+                _ => 5,
+            };
+            lock_or_recover(&state.shared).engine.config.page_size = ps;
+            lock_or_recover(&state.popup_model).page_size = ps;
+            changed_ui = true;
+        }
+        CMD_INLINE_PREVIEW => {
+            let mut st = lock_or_recover(&state.shared);
+            st.engine.config.inline_preview = !st.engine.config.inline_preview;
         }
         CMD_FUZZY_Z_ZH => {
             let mut st = lock_or_recover(&state.shared);

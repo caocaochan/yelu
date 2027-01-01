@@ -71,9 +71,10 @@ use windows::Win32::UI::TextServices::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, ChangeWindowMessageFilterEx, CreateIconIndirect, CreateWindowExW,
     DefWindowProcW, DestroyWindow, GetClassNameW, GetCursorPos, GetGUIThreadInfo,
-    GetSystemMetrics, GetWindowLongPtrW, GetWindowLongW, RegisterClassExW, SendMessageW,
-    SetWindowLongPtrW, ASFW_ANY, CREATESTRUCTW, GUITHREADINFO, GWLP_USERDATA, GWL_STYLE, HICON,
-    HWND_MESSAGE, ICONINFO, MSGFLT_ALLOW, SM_CXSMICON, WM_CREATE, WM_NCDESTROY, WNDCLASSEXW,
+    GetSystemMetrics, GetWindowLongPtrW, GetWindowLongW, GetWindowRect, RegisterClassExW,
+    SendMessageW, SetWindowLongPtrW, ASFW_ANY, CREATESTRUCTW, GUITHREADINFO, GWLP_USERDATA,
+    GWL_STYLE, HICON, HWND_MESSAGE, ICONINFO, MSGFLT_ALLOW, SM_CXSMICON, WM_CREATE, WM_NCDESTROY,
+    WNDCLASSEXW,
 };
 
 use crate::pipe_client::PipeClient;
@@ -398,10 +399,11 @@ impl LingTypeTip_Impl {
 
         // Register native Windows 11 Language Bar Input Mode button ("中" / "英") via GUID_LBI_INPUTMODE
         if let Ok(lb_mgr) = tm.cast::<ITfLangBarItemMgr>() {
-            let (en_rc, upd_rc, sinks_rc, comp_rc, composing_rc, pred_rc, pipe_rc, sid) = {
+            let (en_rc, sp_rc, upd_rc, sinks_rc, comp_rc, composing_rc, pred_rc, pipe_rc, sid) = {
                 let inner = self.inner.borrow();
                 (
                     inner.english_mode.clone(),
+                    inner.smart_punctuation.clone(),
                     inner.updating_compartment.clone(),
                     inner.lang_bar_sinks.clone(),
                     inner.composition.clone(),
@@ -414,6 +416,7 @@ impl LingTypeTip_Impl {
             let btn: ITfLangBarItemButton = LingTypeLangBarButton::new(
                 tm.clone(),
                 en_rc,
+                sp_rc,
                 upd_rc,
                 sinks_rc,
                 comp_rc,
@@ -500,6 +503,8 @@ impl LingTypeTip_Impl {
             smart_punctuation,
             shift_toggle,
             default_en_in_code,
+            auto_english_for_app,
+            ..
         }) = resp
         {
             let should_auto_en = {
@@ -507,7 +512,7 @@ impl LingTypeTip_Impl {
                 inner.smart_punctuation.set(smart_punctuation);
                 inner.shift_toggle.set(shift_toggle);
                 inner.default_en_in_code.set(default_en_in_code);
-                default_en_in_code && is_code && !inner.english_mode.get()
+                (auto_english_for_app || (default_en_in_code && is_code)) && !inner.english_mode.get()
             };
             if should_auto_en {
                 self.apply_english_mode(true, pic, true, false);
@@ -624,6 +629,7 @@ impl LingTypeTip_Impl {
         }
 
         if show_hud {
+            send_fallback_caret_rect(&pipe_rc, sid);
             let _ = pipe_rc.borrow_mut().send(&ClientRequest::ShowModeHud {
                 session_id: sid,
                 label: if now_english { "英".into() } else { "中".into() },
@@ -1063,6 +1069,7 @@ impl ITfThreadMgrEventSink_Impl for LingTypeTip_Impl {
                     });
             }
             if !is_pw {
+                send_fallback_caret_rect(&pipe_rc, sid);
                 if let Some(ctx) = top_ctx {
                     self.request_surrounding_text(&ctx);
                 }
@@ -1330,10 +1337,11 @@ impl ITfKeyEventSink_Impl for LingTypeTip_Impl {
 
             // Ctrl+. (`VK_OEM_PERIOD = 0xBE`) toggles Smart Chinese Punctuation (`。` <-> `.`) live!
             if vk == 0xBE && modifiers == 1 {
-                let (pipe_rc, sid) = {
+                let (pipe_rc, sid, sinks_rc) = {
                     let inner = self.inner.borrow();
-                    (inner.pipe.clone(), inner.session_id)
+                    (inner.pipe.clone(), inner.session_id, inner.lang_bar_sinks.clone())
                 };
+                send_fallback_caret_rect(&pipe_rc, sid);
                 let resp = pipe_rc
                     .borrow_mut()
                     .send(&ClientRequest::ToggleSmartPunct { session_id: sid });
@@ -1341,12 +1349,14 @@ impl ITfKeyEventSink_Impl for LingTypeTip_Impl {
                     smart_punctuation,
                     shift_toggle,
                     default_en_in_code,
+                    ..
                 }) = resp
                 {
                     let inner = self.inner.borrow();
                     inner.smart_punctuation.set(smart_punctuation);
                     inner.shift_toggle.set(shift_toggle);
                     inner.default_en_in_code.set(default_en_in_code);
+                    notify_lang_bar_sinks(&sinks_rc);
                 }
                 return Ok(BOOL(1));
             }
@@ -1370,6 +1380,7 @@ impl ITfKeyEventSink_Impl for LingTypeTip_Impl {
                 commit_text,
                 preedit,
                 preedit_cursor_chars,
+                inline_text,
                 prediction_mode,
                 smart_punctuation,
                 ..
@@ -1403,11 +1414,18 @@ impl ITfKeyEventSink_Impl for LingTypeTip_Impl {
                     "OnKeyDown vk=0x{vk:02X} ch={ch:?} -> consumed commit={commit_text:?} preedit=`{preedit}`"
                 ));
                 if let Some(ctx) = pic {
+                    let (display_preedit, display_cursor) = match inline_text {
+                        Some(it) if !it.is_empty() => {
+                            let len = it.chars().count() as u32;
+                            (it, len)
+                        }
+                        _ => (preedit, preedit_cursor_chars),
+                    };
                     if commit_text.is_some()
-                        || !preedit.is_empty()
+                        || !display_preedit.is_empty()
                         || self.inner.borrow().composition.borrow().is_some()
                     {
-                        self.apply_daemon_action(ctx, commit_text, preedit, preedit_cursor_chars);
+                        self.apply_daemon_action(ctx, commit_text, display_preedit, display_cursor);
                     }
                 }
                 return Ok(BOOL(1));
@@ -1757,10 +1775,12 @@ fn should_eat_key_full(
 
     if in_prediction_mode {
         return match vk {
-            // Tab accepts #1 prediction; Escape dismisses prediction
+            // Tab accepts highlighted prediction; Escape dismisses prediction
             0x09 | 0x1B => true,
-            // Digits 1..=5 (unshifted) accept prediction #1..#5
-            0x31..=0x35 if !shift => true,
+            // Left/Right arrows move highlight across proactive predictions (unshifted)
+            0x25 | 0x27 if !shift => true,
+            // Digits 1..=9 (unshifted) accept prediction #1..#9
+            0x31..=0x39 if !shift => true,
             // Letters start typing / filter predictions
             0x41..=0x5A => true,
             // Smart ZH punctuation right after Chinese commit (only when enabled!)
@@ -1797,7 +1817,7 @@ fn is_cjk_or_zh_punct(c: char) -> bool {
     is_cjk_char(c)
         || matches!(
             c,
-            '。' | '，' | '？' | '！' | '：' | '；' | '（' | '）' | '【' | '】' | '《' | '》' | '、' | '“' | '”' | '‘' | '’' | '…' | '—' | '￥'
+            '。' | '，' | '？' | '！' | '：' | '；' | '（' | '）' | '【' | '】' | '《' | '》' | '、' | '“' | '”' | '‘' | '’' | '「' | '」' | '『' | '』' | '…' | '—' | '￥'
         )
 }
 
@@ -1831,6 +1851,71 @@ fn collapse_and_select_end(ctx: &ITfContext, ec: u32, range: &ITfRange) {
     let _ = unsafe { ctx.SetSelection(ec, &sel) };
     unsafe {
         ManuallyDrop::drop(&mut sel[0].range);
+    }
+}
+
+/// Best-effort caret or focused-window screen anchor sent before Mode HUD toasts or on focus
+/// so toasts appear near the active caret/window instead of falling back to `(160, 160)`.
+fn send_fallback_caret_rect(pipe: &Rc<RefCell<PipeClient>>, session_id: u64) {
+    let mut gui = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    let rect_opt = if unsafe { GetGUIThreadInfo(0, &mut gui) }.is_ok() {
+        if !gui.hwndCaret.0.is_null() {
+            let mut tl = POINT {
+                x: gui.rcCaret.left,
+                y: gui.rcCaret.top,
+            };
+            let mut br = POINT {
+                x: gui.rcCaret.right,
+                y: gui.rcCaret.bottom,
+            };
+            unsafe {
+                if ClientToScreen(gui.hwndCaret, &mut tl).as_bool()
+                    && ClientToScreen(gui.hwndCaret, &mut br).as_bool()
+                    && (tl.x != 0 || tl.y != 0 || br.x != 0 || br.y != 0)
+                {
+                    Some((tl.x, br.y.max(tl.y), (br.x - tl.x).max(1), (br.y - tl.y).max(18)))
+                } else {
+                    None
+                }
+            }
+        } else if !gui.hwndFocus.0.is_null() {
+            let mut wr = RECT::default();
+            if unsafe { GetWindowRect(gui.hwndFocus, &mut wr) }.is_ok()
+                && wr.right > wr.left
+                && wr.bottom > wr.top
+            {
+                let mut cur = POINT::default();
+                if unsafe { GetCursorPos(&mut cur) }.is_ok()
+                    && cur.x >= wr.left
+                    && cur.x <= wr.right
+                    && cur.y >= wr.top
+                    && cur.y <= wr.bottom
+                {
+                    Some((cur.x, cur.y, 1, 20))
+                } else {
+                    Some((wr.left + 48, wr.top + 64, 1, 20))
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if let Some((x, y, width, height)) = rect_opt {
+        let _ = pipe.borrow_mut().send(&ClientRequest::CaretRect {
+            session_id,
+            x,
+            y,
+            width,
+            height,
+        });
     }
 }
 
@@ -2259,6 +2344,7 @@ unsafe extern "system" fn click_callback_wnd_proc(
                         commit_text,
                         preedit,
                         preedit_cursor_chars,
+                        inline_text,
                         prediction_mode,
                         smart_punctuation,
                         ..
@@ -2277,15 +2363,22 @@ unsafe extern "system" fn click_callback_wnd_proc(
                         }
                         if let Ok(dm) = unsafe { st.thread_mgr.GetFocus() } {
                             if let Ok(ctx) = unsafe { dm.GetTop() } {
+                                let (display_preedit, display_cursor) = match inline_text {
+                                    Some(it) if !it.is_empty() => {
+                                        let len = it.chars().count() as u32;
+                                        (it, len)
+                                    }
+                                    _ => (preedit, preedit_cursor_chars),
+                                };
                                 if commit_text.is_some()
-                                    || !preedit.is_empty()
+                                    || !display_preedit.is_empty()
                                     || st.composition.borrow().is_some()
                                 {
                                     let session: ITfEditSession = CommitAndPreeditSession::new(
                                         ctx.clone(),
                                         commit_text,
-                                        preedit,
-                                        preedit_cursor_chars,
+                                        display_preedit,
+                                        display_cursor,
                                         st.input_attr_atom,
                                         st.comp_sink.clone(),
                                         st.composition.clone(),
@@ -2647,6 +2740,7 @@ fn render_mode_hicon(english_mode: bool) -> windows::core::Result<HICON> {
 struct LingTypeLangBarButton {
     thread_mgr: ITfThreadMgr,
     english_mode: Rc<Cell<bool>>,
+    smart_punctuation: Rc<Cell<bool>>,
     updating_compartment: Rc<Cell<bool>>,
     sinks: Rc<RefCell<Vec<(u32, ITfLangBarItemSink)>>>,
     composition: Rc<RefCell<Option<ITfComposition>>>,
@@ -2672,6 +2766,7 @@ impl LingTypeLangBarButton {
     fn new(
         thread_mgr: ITfThreadMgr,
         english_mode: Rc<Cell<bool>>,
+        smart_punctuation: Rc<Cell<bool>>,
         updating_compartment: Rc<Cell<bool>>,
         sinks: Rc<RefCell<Vec<(u32, ITfLangBarItemSink)>>>,
         composition: Rc<RefCell<Option<ITfComposition>>>,
@@ -2687,6 +2782,7 @@ impl LingTypeLangBarButton {
         Self {
             thread_mgr,
             english_mode,
+            smart_punctuation,
             updating_compartment,
             sinks,
             composition,
@@ -2740,10 +2836,11 @@ impl ITfLangBarItem_Impl for LingTypeLangBarButton_Impl {
     }
 
     fn GetTooltipString(&self) -> windows::core::Result<windows::core::BSTR> {
+        let punct = if self.smart_punctuation.get() { "。" } else { "." };
         let tip = if self.english_mode.get() {
-            "夜录 (Yelu) · 英文模式 (左键/Ctrl+Space 切换 · 右键打开菜单)"
+            format!("夜录 (Yelu) · 英文模式 · 标点 {punct} (左键/Ctrl+Space 切换 · 右键打开菜单)")
         } else {
-            "夜录 (Yelu) · 中文模式 (左键/Ctrl+Space 切换 · 右键打开菜单)"
+            format!("夜录 (Yelu) · 中文模式 · 标点 {punct} (左键/Ctrl+Space 切换 · 右键打开菜单)")
         };
         Ok(windows::core::BSTR::from(tip))
     }

@@ -368,6 +368,87 @@ impl PersonalMemory {
         self.banned.contains(word)
     }
 
+    /// Return all permanently banned candidates (sorted alphabetically for UI display).
+    pub fn list_banned(&self) -> Vec<String> {
+        let mut out: Vec<String> = self.banned.iter().cloned().collect();
+        out.sort();
+        out
+    }
+
+    /// Clear every entry in the ban list while keeping all learned words and history intact.
+    pub fn clear_all_banned(&mut self) {
+        self.banned.clear();
+    }
+
+    /// Return taught / learned pinyin -> word mappings sorted by decayed strength descending.
+    pub fn list_custom_phrases(&self, limit: usize) -> Vec<(String, String, f32)> {
+        let mut out: Vec<(String, String, f32)> = Vec::new();
+        for (py, map) in &self.pinyin_overrides {
+            for (word, stat) in map {
+                if self.banned.contains(word) {
+                    continue;
+                }
+                let eff = stat.decayed(self.tick, self.half_life_ticks);
+                if eff > 0.05 {
+                    out.push((py.clone(), word.clone(), eff));
+                }
+            }
+        }
+        out.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+        out.truncate(limit);
+        out
+    }
+
+    /// Remove a specific pinyin -> word override without banning the word globally.
+    pub fn remove_custom_phrase(&mut self, pinyin_key: &str, word: &str) {
+        let key = pinyin_key.to_ascii_lowercase().replace(' ', "'");
+        if let Some(map) = self.pinyin_overrides.get_mut(&key) {
+            map.remove(word);
+            if map.is_empty() {
+                self.pinyin_overrides.remove(&key);
+            }
+        }
+    }
+
+    /// Return top learned unigrams sorted by decayed strength descending.
+    pub fn list_top_learned(&self, limit: usize) -> Vec<(String, f32)> {
+        let mut out: Vec<(String, f32)> = self
+            .unigrams
+            .iter()
+            .filter(|(w, _)| !self.banned.contains(w.as_str()))
+            .filter_map(|(w, stat)| {
+                let eff = stat.decayed(self.tick, self.half_life_ticks);
+                (eff > 0.05).then(|| (w.clone(), eff))
+            })
+            .collect();
+        out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        out.truncate(limit);
+        out
+    }
+
+    /// Forget a learned word from personal history without adding it to the permanent ban list.
+    pub fn forget_word(&mut self, word: &str) {
+        self.unigrams.remove(word);
+        self.english_words.remove(&word.to_ascii_lowercase());
+        for map in self.pinyin_overrides.values_mut() {
+            map.remove(word);
+        }
+        self.pinyin_overrides.retain(|_, m| !m.is_empty());
+        for map in self.bigrams.values_mut() {
+            map.remove(word);
+        }
+        for p1_map in self.trigrams.values_mut() {
+            for map in p1_map.values_mut() {
+                map.remove(word);
+            }
+        }
+        for map in self.app_prefs.values_mut() {
+            map.remove(word);
+        }
+        self.knn_ring.retain(|e| e.token != word);
+        self.knn_write_idx = self.knn_ring.len() % self.knn_capacity;
+    }
+
     pub fn has_english_word(&self, lower: &str) -> bool {
         self.english_words.contains_key(lower)
     }

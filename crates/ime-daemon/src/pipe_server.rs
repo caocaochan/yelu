@@ -3,7 +3,7 @@
 //! apps can all communicate seamlessly with `ime-daemon.exe`.
 
 use std::collections::HashMap;
-use std::io::{self, Cursor};
+use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -16,7 +16,8 @@ use ime_core::script::ScriptMode;
 use ime_core::{EngineOutcome, ImeEngine, KeyInput, SessionState};
 use ime_ipc::{current_session_pipe_name, CandidateView, ClientRequest, DaemonResponse};
 use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL};
+use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL, POINT, RECT};
+use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
@@ -24,16 +25,18 @@ use windows::Win32::Security::{
     GetTokenInformation, TokenUser, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY,
     TOKEN_USER,
 };
-use windows::Win32::Storage::FileSystem::{
-    ReadFile, WriteFile, PIPE_ACCESS_DUPLEX,
-};
+use windows::Win32::Storage::FileSystem::{ReadFile, WriteFile, PIPE_ACCESS_DUPLEX};
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
     PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetWindowRect, GetWindowThreadProcessId,
+    GUITHREADINFO,
+};
 
-use crate::popup::{PopupFontSize, PopupLayout, PopupModel, PopupTheme};
+use crate::popup::{HudStyle, PopupFontSize, PopupLayout, PopupModel, PopupTheme};
 
 pub fn lock_or_recover<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -56,9 +59,42 @@ pub struct SharedDaemonState {
     pub last_notified_version: Option<String>,
     pub shift_toggle: bool,
     pub default_en_in_code: bool,
+    /// User-configured `.exe` basenames (lowercased) that default to English passthrough on focus.
+    pub english_apps: Vec<String>,
+}
+
+fn is_builtin_code_exe(exe_lower: &str) -> bool {
+    matches!(
+        exe_lower,
+        "code.exe"
+            | "windowsterminal.exe"
+            | "wt.exe"
+            | "pwsh.exe"
+            | "powershell.exe"
+            | "cmd.exe"
+            | "devenv.exe"
+            | "idea64.exe"
+            | "clion64.exe"
+            | "rustrover64.exe"
+            | "cursor.exe"
+            | "zed.exe"
+            | "neovide.exe"
+    )
 }
 
 impl SharedDaemonState {
+    pub fn should_auto_english_for_process(&self, proc_name: &str) -> bool {
+        let lower = proc_name.to_ascii_lowercase();
+        let exe = lower.rsplit(['\\', '/']).next().unwrap_or(&lower);
+        if exe.is_empty() {
+            return false;
+        }
+        if self.default_en_in_code && is_builtin_code_exe(exe) {
+            return true;
+        }
+        self.english_apps.iter().any(|a| a.eq_ignore_ascii_case(exe))
+    }
+
     /// Switch the active engine session slot to `session_id` (saving the previous session
     /// in `self.sessions` so concurrent apps never clobber each other's composition/context).
     pub fn activate_session(&mut self, session_id: u64) {
@@ -107,6 +143,7 @@ impl SharedDaemonState {
                         let (st, dec) = parse_input_behavior_settings_json(&text);
                         self.shift_toggle = st;
                         self.default_en_in_code = dec;
+                        self.english_apps = parse_english_apps_json(&text);
                     }
                 }
             }
@@ -124,20 +161,156 @@ impl SharedDaemonState {
         }
     }
 
+    pub fn save_memory_now(&mut self) {
+        self.commits_since_save = 0;
+        if let Some(parent) = self.memory_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if self.engine.memory.save_to_file(&self.memory_path).is_ok() {
+            self.last_memory_mtime = std::fs::metadata(&self.memory_path)
+                .ok()
+                .and_then(|m| m.modified().ok());
+        }
+    }
+
     pub fn maybe_persist_memory(&mut self) {
         self.commits_since_save += 1;
         if self.commits_since_save >= 20 {
-            self.commits_since_save = 0;
-            if let Some(parent) = self.memory_path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            if self.engine.memory.save_to_file(&self.memory_path).is_ok() {
-                self.last_memory_mtime = std::fs::metadata(&self.memory_path)
-                    .ok()
-                    .and_then(|m| m.modified().ok());
-            }
+            self.save_memory_now();
         }
     }
+}
+
+/// Persist all current engine + popup + behavior + updater settings cleanly to `settings.json`.
+pub fn persist_current_settings(
+    shared: &Arc<Mutex<SharedDaemonState>>,
+    popup_model: &Arc<Mutex<PopupModel>>,
+) {
+    let mut st = lock_or_recover(shared);
+    let pm = lock_or_recover(popup_model);
+    let json = serialize_settings_json(
+        &st.engine,
+        &pm,
+        st.auto_check_updates,
+        st.last_notified_version.as_deref(),
+        st.shift_toggle,
+        st.default_en_in_code,
+        &st.english_apps,
+    );
+    drop(pm);
+    if let Some(parent) = st.settings_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if std::fs::write(&st.settings_path, json).is_ok() {
+        st.last_settings_mtime = std::fs::metadata(&st.settings_path)
+            .ok()
+            .and_then(|m| m.modified().ok());
+    }
+}
+
+/// Live fallback anchor for HUD toasts / first popup before a TSF edit session reports a caret rect:
+/// queries foreground window's `GetGUIThreadInfo` caret -> focused window / cursor -> `(160, 160)`.
+pub fn resolve_live_caret_or_cursor() -> (i32, i32, i32, i32) {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if !fg.0.is_null() {
+            let tid = GetWindowThreadProcessId(fg, None);
+            if tid != 0 {
+                let mut gui = GUITHREADINFO {
+                    cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+                    ..Default::default()
+                };
+                if GetGUIThreadInfo(tid, &mut gui).is_ok() {
+                    if !gui.hwndCaret.0.is_null() {
+                        let mut tl = POINT {
+                            x: gui.rcCaret.left,
+                            y: gui.rcCaret.top,
+                        };
+                        let mut br = POINT {
+                            x: gui.rcCaret.right,
+                            y: gui.rcCaret.bottom,
+                        };
+                        if ClientToScreen(gui.hwndCaret, &mut tl).as_bool()
+                            && ClientToScreen(gui.hwndCaret, &mut br).as_bool()
+                            && (tl.x != 0 || tl.y != 0 || br.x != 0 || br.y != 0)
+                        {
+                            return (
+                                tl.x,
+                                br.y.max(tl.y),
+                                (br.x - tl.x).max(1),
+                                (br.y - tl.y).clamp(16, 80),
+                            );
+                        }
+                    }
+                    let target = if !gui.hwndFocus.0.is_null() {
+                        gui.hwndFocus
+                    } else {
+                        fg
+                    };
+                    let mut wr = RECT::default();
+                    if GetWindowRect(target, &mut wr).is_ok()
+                        && wr.right > wr.left
+                        && wr.bottom > wr.top
+                    {
+                        let mut cur = POINT::default();
+                        if GetCursorPos(&mut cur).is_ok()
+                            && cur.x >= wr.left
+                            && cur.x <= wr.right
+                            && cur.y >= wr.top
+                            && cur.y <= wr.bottom
+                        {
+                            return (cur.x, cur.y, 1, 20);
+                        }
+                        return (wr.left + 48, wr.top + 64, 1, 20);
+                    }
+                }
+            }
+        }
+        let mut cur = POINT::default();
+        if GetCursorPos(&mut cur).is_ok() {
+            return (cur.x, cur.y, 1, 20);
+        }
+    }
+    (160, 160, 1, 20)
+}
+
+fn caret_for_session_or_live(st: &SharedDaemonState, session_id: Option<u64>) -> (i32, i32, i32, i32) {
+    if let Some(sid) = session_id {
+        if let Some(&c) = st.caret_by_session.get(&sid) {
+            return c;
+        }
+    }
+    if let Some(sid) = st.active_session_id {
+        if let Some(&c) = st.caret_by_session.get(&sid) {
+            return c;
+        }
+    }
+    resolve_live_caret_or_cursor()
+}
+
+/// Display a brief near-caret color-coded Mode HUD toast (`中` / `英` / `标点 。` / `联想 开` / `简` / `繁`).
+pub fn show_hud_toast(
+    shared: &Arc<Mutex<SharedDaemonState>>,
+    popup_model: &Arc<Mutex<PopupModel>>,
+    notify_ui: &Arc<dyn Fn() + Send + Sync>,
+    session_id: Option<u64>,
+    label: impl Into<String>,
+    style: HudStyle,
+) {
+    let caret = {
+        let st = lock_or_recover(shared);
+        caret_for_session_or_live(&st, session_id)
+    };
+    {
+        let mut pm = lock_or_recover(popup_model);
+        pm.caret_x = caret.0;
+        pm.caret_y = caret.1;
+        pm.caret_h = caret.3;
+        pm.hud_label = Some(label.into());
+        pm.hud_style = style;
+        pm.hud_expires_at = Some(Instant::now() + Duration::from_millis(950));
+    }
+    notify_ui();
 }
 
 /// Whitespace-tolerant, string-aware flat JSON parser for `settings.json` (tolerates pretty-printed
@@ -246,6 +419,23 @@ pub fn apply_settings_json(engine: &mut ImeEngine, popup: Option<&mut PopupModel
     engine.config.decoder.smart_spacing = spacing;
     engine.config.prediction.smart_spacing = spacing;
     engine.config.smart_punctuation = get_bool("smart_punct", engine.config.smart_punctuation);
+    engine.config.traditional_corner_quotes = get_bool(
+        "trad_corner_quotes",
+        engine.config.traditional_corner_quotes,
+    );
+    engine.config.inline_preview = get_bool("inline_preview", engine.config.inline_preview);
+    engine.config.decoder.emoji_candidates =
+        get_bool("emoji_candidates", engine.config.decoder.emoji_candidates);
+    engine.config.decoder.expressive_helpers = get_bool(
+        "expressive_helpers",
+        engine.config.decoder.expressive_helpers,
+    );
+
+    if let Some(ps_str) = map.get("page_size") {
+        if let Ok(ps) = ps_str.parse::<usize>() {
+            engine.config.page_size = ps.clamp(5, 9);
+        }
+    }
 
     if let Some(s) = map.get("script_mode") {
         engine.config.decoder.script_mode = ScriptMode::parse(s);
@@ -264,6 +454,7 @@ pub fn apply_settings_json(engine: &mut ImeEngine, popup: Option<&mut PopupModel
 
     // Popup appearance settings (hot-reloaded live!)
     if let Some(pm) = popup {
+        pm.page_size = engine.config.page_size.clamp(5, 9);
         if let Some(s) = map.get("popup_layout") {
             match s.as_str() {
                 "vertical" => pm.layout = PopupLayout::Vertical,
@@ -298,6 +489,22 @@ pub fn parse_input_behavior_settings_json(json: &str) -> (bool, bool) {
     (shift_toggle, default_en_in_code)
 }
 
+/// Parse user-configured comma-separated `english_apps` `.exe` list from `settings.json`.
+pub fn parse_english_apps_json(json: &str) -> Vec<String> {
+    let map = parse_settings_map(json);
+    let Some(raw) = map.get("english_apps") else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = raw
+        .split([',', ';', '\n'])
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
 /// Parse `auto_check_updates` (defaults to `true`) and `last_notified_version` from `settings.json`.
 pub fn parse_updater_settings_json(json: &str) -> (bool, Option<String>) {
     let map = parse_settings_map(json);
@@ -309,6 +516,19 @@ pub fn parse_updater_settings_json(json: &str) -> (bool, Option<String>) {
     (auto_check, last_notified)
 }
 
+fn escape_json_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' | '\r' | '\t' => {}
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 /// Serialize active engine + popup + behavior + updater preferences to `%APPDATA%\Yelu\settings.json`.
 pub fn serialize_settings_json(
     engine: &ImeEngine,
@@ -317,6 +537,7 @@ pub fn serialize_settings_json(
     last_notified_version: Option<&str>,
     shift_toggle: bool,
     default_en_in_code: bool,
+    english_apps: &[String],
 ) -> String {
     let sens = match engine.config.prediction.sensitivity {
         PredictionSensitivity::Off => "off",
@@ -344,15 +565,22 @@ pub fn serialize_settings_json(
         PopupFontSize::Large => "large",
     };
     let fz = engine.config.decoder.fuzzy;
-    let notified = last_notified_version.unwrap_or("");
+    let notified = escape_json_str(last_notified_version.unwrap_or(""));
+    let apps_csv = escape_json_str(&english_apps.join(","));
     format!(
         "{{\
 \"pred_enabled\":{},\
 \"pred_sensitivity\":\"{}\",\
 \"smart_spacing\":{},\
 \"smart_punct\":{},\
+\"trad_corner_quotes\":{},\
+\"inline_preview\":{},\
+\"emoji_candidates\":{},\
+\"expressive_helpers\":{},\
+\"page_size\":{},\
 \"shift_toggle\":{},\
 \"default_en_in_code\":{},\
+\"english_apps\":\"{}\",\
 \"script_mode\":\"{}\",\
 \"fuzzy_z_zh\":{},\
 \"fuzzy_c_ch\":{},\
@@ -373,8 +601,14 @@ pub fn serialize_settings_json(
         sens,
         engine.config.decoder.smart_spacing,
         engine.config.smart_punctuation,
+        engine.config.traditional_corner_quotes,
+        engine.config.inline_preview,
+        engine.config.decoder.emoji_candidates,
+        engine.config.decoder.expressive_helpers,
+        engine.config.page_size.clamp(5, 9),
         shift_toggle,
         default_en_in_code,
+        apps_csv,
         script,
         fz.z_zh,
         fz.c_ch,
@@ -399,6 +633,7 @@ pub fn spawn_pipe_server(
     popup_model: Arc<Mutex<PopupModel>>,
     notify_ui: Arc<dyn Fn() + Send + Sync>,
     show_menu: Arc<dyn Fn(i32, i32) + Send + Sync>,
+    open_settings: Arc<dyn Fn() + Send + Sync>,
 ) {
     thread::spawn(move || {
         let pipe_name = current_session_pipe_name();
@@ -417,10 +652,8 @@ pub fn spawn_pipe_server(
                 }
             };
 
-            // Wait for a TSF client (`ime-tsf.dll` inside any app process) to connect.
             let connected = unsafe { ConnectNamedPipe(handle, None) };
             if connected.is_err() {
-                // `ERROR_PIPE_CONNECTED` means client connected between Create and Connect — still valid!
                 let err = windows::core::Error::from_win32();
                 if err.code().0 as u32 != 0x80070217 {
                     unsafe {
@@ -434,11 +667,12 @@ pub fn spawn_pipe_server(
             let popup_c = popup_model.clone();
             let notify_c = notify_ui.clone();
             let menu_c = show_menu.clone();
+            let settings_c = open_settings.clone();
             let raw_handle = handle.0 as usize;
 
             thread::spawn(move || {
                 let h = HANDLE(raw_handle as *mut _);
-                handle_client_connection(h, shared_c, popup_c, notify_c, menu_c);
+                handle_client_connection(h, shared_c, popup_c, notify_c, menu_c, settings_c);
                 unsafe {
                     let _ = DisconnectNamedPipe(h);
                     let _ = CloseHandle(h);
@@ -478,9 +712,6 @@ fn current_user_sid_string() -> Option<String> {
 }
 
 fn create_appcontainer_pipe(pipe_wide: &[u16]) -> windows::core::Result<HANDLE> {
-    // Restrict DACL strictly to SYSTEM (SY), Administrators (BA), the current logged-in user's SID
-    // (instead of broad Authenticated Users `AU`), and ALL APPLICATION PACKAGES (AC / UWP),
-    // PLUS Low Mandatory Integrity Label (S:(ML;;NW;;;LW)) and `PIPE_REJECT_REMOTE_CLIENTS`!
     let user_ace = match current_user_sid_string() {
         Some(sid) => format!("(A;;GRGW;;;{sid})"),
         None => "(A;;GRGW;;;AU)".to_string(),
@@ -534,6 +765,7 @@ fn handle_client_connection(
     popup_model: Arc<Mutex<PopupModel>>,
     notify_ui: Arc<dyn Fn() + Send + Sync>,
     show_menu: Arc<dyn Fn(i32, i32) + Send + Sync>,
+    open_settings: Arc<dyn Fn() + Send + Sync>,
 ) {
     let mut reader = PipeStream { handle };
     loop {
@@ -542,7 +774,14 @@ fn handle_client_connection(
             Err(_) => break,
         };
 
-        let resp = process_request(req, &shared, &popup_model, &notify_ui, &show_menu);
+        let resp = process_request(
+            req,
+            &shared,
+            &popup_model,
+            &notify_ui,
+            &show_menu,
+            &open_settings,
+        );
         if let Ok(frame) = resp.encode() {
             if write_all_pipe(handle, &frame).is_err() {
                 break;
@@ -557,11 +796,16 @@ fn process_request(
     popup_model: &Arc<Mutex<PopupModel>>,
     notify_ui: &Arc<dyn Fn() + Send + Sync>,
     show_menu: &Arc<dyn Fn(i32, i32) + Send + Sync>,
+    open_settings: &Arc<dyn Fn() + Send + Sync>,
 ) -> DaemonResponse {
     match req {
         ClientRequest::Ping => DaemonResponse::Pong,
         ClientRequest::ShowMenu { x, y } => {
             show_menu(x, y);
+            DaemonResponse::Pong
+        }
+        ClientRequest::OpenSettings => {
+            open_settings();
             DaemonResponse::Pong
         }
         ClientRequest::QueryConfig => {
@@ -571,71 +815,48 @@ fn process_request(
                 smart_punctuation: st.engine.config.smart_punctuation,
                 shift_toggle: st.shift_toggle,
                 default_en_in_code: st.default_en_in_code,
+                auto_english_for_app: false,
+                inline_preview: st.engine.config.inline_preview,
             }
         }
         ClientRequest::ToggleSmartPunct { session_id } => {
-            let (smart_punct, shift_toggle, default_en_in_code, caret) = {
+            let (smart_punct, shift_toggle, default_en_in_code, inline_preview) = {
                 let mut st = lock_or_recover(shared);
                 st.activate_session(session_id);
                 st.engine.config.smart_punctuation = !st.engine.config.smart_punctuation;
-                let sp = st.engine.config.smart_punctuation;
-                let pm = lock_or_recover(popup_model);
-                let json = serialize_settings_json(
-                    &st.engine,
-                    &pm,
-                    st.auto_check_updates,
-                    st.last_notified_version.as_deref(),
+                (
+                    st.engine.config.smart_punctuation,
                     st.shift_toggle,
                     st.default_en_in_code,
-                );
-                drop(pm);
-                if let Some(parent) = st.settings_path.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                if std::fs::write(&st.settings_path, json).is_ok() {
-                    st.last_settings_mtime = std::fs::metadata(&st.settings_path)
-                        .ok()
-                        .and_then(|m| m.modified().ok());
-                }
-                let caret = st
-                    .caret_by_session
-                    .get(&session_id)
-                    .copied()
-                    .unwrap_or((160, 160, 1, 20));
-                (sp, st.shift_toggle, st.default_en_in_code, caret)
+                    st.engine.config.inline_preview,
+                )
             };
-            {
-                let mut pm = lock_or_recover(popup_model);
-                pm.caret_x = caret.0;
-                pm.caret_y = caret.1;
-                pm.caret_h = caret.3;
-                pm.hud_label = Some(if smart_punct { "标点 。".into() } else { "标点 .".into() });
-                pm.hud_expires_at = Some(Instant::now() + Duration::from_millis(950));
-            }
-            notify_ui();
+            persist_current_settings(shared, popup_model);
+            show_hud_toast(
+                shared,
+                popup_model,
+                notify_ui,
+                Some(session_id),
+                if smart_punct { "标点 。" } else { "标点 ." },
+                HudStyle::Info,
+            );
             DaemonResponse::Config {
                 smart_punctuation: smart_punct,
                 shift_toggle,
                 default_en_in_code,
+                auto_english_for_app: false,
+                inline_preview,
             }
         }
         ClientRequest::ShowModeHud { session_id, label } => {
-            let caret = {
-                let st = lock_or_recover(shared);
-                st.caret_by_session
-                    .get(&session_id)
-                    .copied()
-                    .unwrap_or((160, 160, 1, 20))
+            let style = if label.contains('英') {
+                HudStyle::English
+            } else if label.contains('中') {
+                HudStyle::Chinese
+            } else {
+                HudStyle::Info
             };
-            {
-                let mut pm = lock_or_recover(popup_model);
-                pm.caret_x = caret.0;
-                pm.caret_y = caret.1;
-                pm.caret_h = caret.3;
-                pm.hud_label = Some(label);
-                pm.hud_expires_at = Some(Instant::now() + Duration::from_millis(900));
-            }
-            notify_ui();
+            show_hud_toast(shared, popup_model, notify_ui, Some(session_id), label, style);
             DaemonResponse::Pong
         }
         ClientRequest::SurroundingText {
@@ -659,7 +880,7 @@ fn process_request(
             DaemonResponse::Pong
         }
         ClientRequest::SelectCandidate { session_id, index } => {
-            let (outcome, caret, smart_punct) = {
+            let (outcome, caret, smart_punct, page_size) = {
                 let mut st = lock_or_recover(shared);
                 st.activate_session(session_id);
                 st.maybe_hot_reload(popup_model);
@@ -667,30 +888,41 @@ fn process_request(
                 if outcome.commit.is_some() {
                     st.maybe_persist_memory();
                 }
-                let caret = st
-                    .caret_by_session
-                    .get(&session_id)
-                    .copied()
-                    .unwrap_or((160, 160, 1, 20));
-                (outcome, caret, st.engine.config.smart_punctuation)
+                let caret = caret_for_session_or_live(&st, Some(session_id));
+                (
+                    outcome,
+                    caret,
+                    st.engine.config.smart_punctuation,
+                    st.engine.config.page_size,
+                )
             };
-            apply_outcome_to_popup_and_respond(outcome, caret, smart_punct, popup_model, notify_ui)
+            apply_outcome_to_popup_and_respond(
+                outcome,
+                caret,
+                smart_punct,
+                page_size,
+                popup_model,
+                notify_ui,
+            )
         }
         ClientRequest::FocusChanged {
             session_id,
             process_name,
             is_password_field,
         } => {
-            let (smart_punct, shift_toggle, default_en_in_code) = {
+            let (smart_punct, shift_toggle, default_en_in_code, auto_en, inline_preview) = {
                 let mut st = lock_or_recover(shared);
                 st.activate_session(session_id);
                 st.maybe_hot_reload(popup_model);
+                let auto_en = st.should_auto_english_for_process(&process_name);
                 st.engine.set_process_name(&process_name, is_password_field);
                 st.engine.reset_context();
                 (
                     st.engine.config.smart_punctuation,
                     st.shift_toggle,
                     st.default_en_in_code,
+                    auto_en,
+                    st.engine.config.inline_preview,
                 )
             };
             {
@@ -704,6 +936,8 @@ fn process_request(
                 smart_punctuation: smart_punct,
                 shift_toggle,
                 default_en_in_code,
+                auto_english_for_app: auto_en,
+                inline_preview,
             }
         }
         ClientRequest::CaretRect {
@@ -737,8 +971,6 @@ fn process_request(
                     st.engine.reset_context();
                     true
                 } else {
-                    // Stale ResetSession from a backgrounded window: clear ONLY that session
-                    // without disrupting the newly focused window's active composition/popup!
                     st.sessions.remove(&session_id);
                     st.caret_by_session.remove(&session_id);
                     st.callback_hwnd_by_session.remove(&session_id);
@@ -762,37 +994,67 @@ fn process_request(
             ch,
             modifiers,
         } => {
-            let (outcome, caret, smart_punct) = {
+            let (layout, in_pred_mode) = {
+                let pm = lock_or_recover(popup_model);
+                (pm.layout, pm.prediction_mode && pm.visible)
+            };
+            let (outcome, caret, smart_punct, page_size, toggled_pred) = {
                 let mut st = lock_or_recover(shared);
                 st.activate_session(session_id);
                 st.maybe_hot_reload(popup_model);
                 let is_composing = st.engine.is_composing();
                 let sp = st.engine.config.smart_punctuation;
-                let Some(key_input) = map_win_key(vk_code, ch, modifiers, is_composing) else {
+                let Some(key_input) =
+                    map_win_key(vk_code, ch, modifiers, is_composing, in_pred_mode, layout)
+                else {
                     return DaemonResponse::Action {
                         consumed: false,
                         commit_text: None,
                         preedit: String::new(),
                         preedit_cursor_chars: 0,
+                        inline_text: None,
                         ghost_preview: None,
                         prediction_mode: false,
                         smart_punctuation: sp,
                         candidates: Vec::new(),
                     };
                 };
+                let is_pred_toggle = matches!(key_input, KeyInput::ToggleProactivePrediction);
                 let outcome = st.engine.handle_key(key_input);
                 if outcome.commit.is_some() {
                     st.maybe_persist_memory();
                 }
-                let caret = st
-                    .caret_by_session
-                    .get(&session_id)
-                    .copied()
-                    .unwrap_or((160, 160, 1, 20));
-                (outcome, caret, st.engine.config.smart_punctuation)
+                let caret = caret_for_session_or_live(&st, Some(session_id));
+                let toggled_pred = is_pred_toggle.then_some(st.engine.config.prediction.enabled);
+                (
+                    outcome,
+                    caret,
+                    st.engine.config.smart_punctuation,
+                    st.engine.config.page_size,
+                    toggled_pred,
+                )
             };
 
-            apply_outcome_to_popup_and_respond(outcome, caret, smart_punct, popup_model, notify_ui)
+            let resp = apply_outcome_to_popup_and_respond(
+                outcome,
+                caret,
+                smart_punct,
+                page_size,
+                popup_model,
+                notify_ui,
+            );
+            if let Some(now_enabled) = toggled_pred {
+                persist_current_settings(shared, popup_model);
+                show_hud_toast(
+                    shared,
+                    popup_model,
+                    notify_ui,
+                    Some(session_id),
+                    if now_enabled { "联想 开" } else { "联想 关" },
+                    HudStyle::Info,
+                );
+            }
+            resp
         }
     }
 }
@@ -803,7 +1065,9 @@ fn outcome_to_candidate_views(outcome: &EngineOutcome) -> Vec<CandidateView> {
         .iter()
         .map(|c| CandidateView {
             text: c.text.clone(),
-            hint: if c.is_prediction {
+            hint: if !c.hint.is_empty() {
+                c.hint.clone()
+            } else if c.is_prediction {
                 format!("{:.0}%", c.score * 100.0)
             } else {
                 String::new()
@@ -818,6 +1082,7 @@ fn apply_outcome_to_popup_and_respond(
     outcome: EngineOutcome,
     caret: (i32, i32, i32, i32),
     smart_punctuation: bool,
+    page_size: usize,
     popup_model: &Arc<Mutex<PopupModel>>,
     notify_ui: &Arc<dyn Fn() + Send + Sync>,
 ) -> DaemonResponse {
@@ -829,15 +1094,16 @@ fn apply_outcome_to_popup_and_respond(
         pm.caret_h = caret.3;
         pm.preedit = outcome.preedit.clone();
         pm.preedit_cursor_chars = outcome.preedit_cursor_chars;
+        pm.locked_prefix_chars = outcome.locked_prefix_chars;
         pm.ghost_preview = outcome.ghost_preview.clone();
         pm.prediction_mode = outcome.prediction_mode;
         pm.page_index = outcome.page_index;
         pm.selected_index = outcome.selected_index;
         pm.total_pages = outcome.total_pages;
+        pm.page_size = page_size.clamp(5, 9);
         pm.candidates = candidates.clone();
         pm.visible = !pm.preedit.is_empty() || !pm.candidates.is_empty();
         if pm.visible {
-            // Dismiss any transient mode HUD once active typing resumes.
             pm.hud_label = None;
             pm.hud_expires_at = None;
         }
@@ -849,6 +1115,7 @@ fn apply_outcome_to_popup_and_respond(
         commit_text: outcome.commit,
         preedit: outcome.preedit,
         preedit_cursor_chars: outcome.preedit_cursor_chars as u32,
+        inline_text: outcome.inline_text,
         ghost_preview: outcome.ghost_preview,
         prediction_mode: outcome.prediction_mode,
         smart_punctuation,
@@ -856,8 +1123,8 @@ fn apply_outcome_to_popup_and_respond(
     }
 }
 
-/// Flip the active candidate page directly inside `ime-daemon` when clicking `‹` or `›`
-/// in the popup — zero `SendInput`, 100% immune to UIPI in elevated/admin apps!
+/// Flip the active candidate page directly inside `ime-daemon` when clicking `‹` / `›` or
+/// scrolling the mouse wheel over the popup — zero `SendInput`, 100% immune to UIPI!
 pub fn flip_active_page(
     shared: &Arc<Mutex<SharedDaemonState>>,
     popup_model: &Arc<Mutex<PopupModel>>,
@@ -880,6 +1147,7 @@ pub fn flip_active_page(
         let mut pm = lock_or_recover(popup_model);
         pm.preedit = outcome.preedit;
         pm.preedit_cursor_chars = outcome.preedit_cursor_chars;
+        pm.locked_prefix_chars = outcome.locked_prefix_chars;
         pm.ghost_preview = outcome.ghost_preview;
         pm.prediction_mode = outcome.prediction_mode;
         pm.page_index = outcome.page_index;
@@ -891,7 +1159,43 @@ pub fn flip_active_page(
     true
 }
 
-fn map_win_key(vk: u16, ch: Option<char>, modifiers: u8, is_composing: bool) -> Option<KeyInput> {
+/// Ban a specific visible candidate slot directly inside `ime-daemon` (from popup right-click menu).
+pub fn ban_active_candidate_slot(
+    shared: &Arc<Mutex<SharedDaemonState>>,
+    popup_model: &Arc<Mutex<PopupModel>>,
+    slot: usize,
+) -> bool {
+    let outcome = {
+        let mut st = lock_or_recover(shared);
+        let outcome = st.engine.handle_key(KeyInput::BanSlot(slot));
+        st.save_memory_now();
+        outcome
+    };
+    let candidates = outcome_to_candidate_views(&outcome);
+    {
+        let mut pm = lock_or_recover(popup_model);
+        pm.preedit = outcome.preedit;
+        pm.preedit_cursor_chars = outcome.preedit_cursor_chars;
+        pm.locked_prefix_chars = outcome.locked_prefix_chars;
+        pm.ghost_preview = outcome.ghost_preview;
+        pm.prediction_mode = outcome.prediction_mode;
+        pm.page_index = outcome.page_index;
+        pm.selected_index = outcome.selected_index;
+        pm.total_pages = outcome.total_pages;
+        pm.candidates = candidates;
+        pm.visible = !pm.preedit.is_empty() || !pm.candidates.is_empty();
+    }
+    true
+}
+
+pub fn map_win_key(
+    vk: u16,
+    ch: Option<char>,
+    modifiers: u8,
+    is_composing: bool,
+    in_prediction_mode: bool,
+    layout: PopupLayout,
+) -> Option<KeyInput> {
     let ctrl = (modifiers & 1) != 0;
     let shift = (modifiers & 2) != 0;
     let alt = (modifiers & 4) != 0;
@@ -904,7 +1208,7 @@ fn map_win_key(vk: u16, ch: Option<char>, modifiers: u8, is_composing: bool) -> 
     if ctrl && shift && vk == 0x50 {
         return Some(KeyInput::ToggleProactivePrediction);
     }
-    // Ctrl+Delete -> Permanently ban top candidate
+    // Ctrl+Delete -> Permanently ban highlighted candidate/prediction
     if ctrl && vk == 0x2E {
         return Some(KeyInput::BanCandidate(0));
     }
@@ -931,12 +1235,31 @@ fn map_win_key(vk: u16, ch: Option<char>, modifiers: u8, is_composing: bool) -> 
         0x24 if is_composing && !shift => Some(KeyInput::CursorHome),
         0x23 if is_composing && !shift => Some(KeyInput::CursorEnd),
         0x2E if is_composing && !shift => Some(KeyInput::Delete),
-        // `-` / `PageUp` / `Up` and `=` / `PageDown` / `Down` page through all candidates
-        0xBB | 0x22 | 0x28 if is_composing && !shift => Some(KeyInput::PageNext),
-        0xBD | 0x21 | 0x26 if is_composing && !shift => Some(KeyInput::PagePrev),
-        // `Right` / `Left` move candidate selection across candidates and pages
-        0x27 if is_composing && !shift => Some(KeyInput::SelectNext),
-        0x25 if is_composing && !shift => Some(KeyInput::SelectPrev),
+        // `-` / `PageUp` and `=` / `PageDown` always page through candidates
+        0xBB | 0x22 if is_composing && !shift => Some(KeyInput::PageNext),
+        0xBD | 0x21 if is_composing && !shift => Some(KeyInput::PagePrev),
+        // Layout-aware arrows while composing:
+        // Horizontal -> Left/Right select item, Up/Down flip page
+        // Vertical   -> Up/Down select item, Left/Right flip page!
+        0x27 if is_composing && !shift => Some(match layout {
+            PopupLayout::Horizontal => KeyInput::SelectNext,
+            PopupLayout::Vertical => KeyInput::PageNext,
+        }),
+        0x25 if is_composing && !shift => Some(match layout {
+            PopupLayout::Horizontal => KeyInput::SelectPrev,
+            PopupLayout::Vertical => KeyInput::PagePrev,
+        }),
+        0x28 if is_composing && !shift => Some(match layout {
+            PopupLayout::Horizontal => KeyInput::PageNext,
+            PopupLayout::Vertical => KeyInput::SelectNext,
+        }),
+        0x26 if is_composing && !shift => Some(match layout {
+            PopupLayout::Horizontal => KeyInput::PagePrev,
+            PopupLayout::Vertical => KeyInput::SelectPrev,
+        }),
+        // Proactive prediction mode: Left/Right move highlight across predictions
+        0x27 if in_prediction_mode && !shift => Some(KeyInput::SelectNext),
+        0x25 if in_prediction_mode && !shift => Some(KeyInput::SelectPrev),
         0x30..=0x39 if !shift => Some(KeyInput::Digit((vk - 0x30) as u8)),
         _ => ch.map(KeyInput::Char),
     }
@@ -969,68 +1292,13 @@ fn write_all_pipe(handle: HANDLE, mut data: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-#[allow(dead_code)]
-fn _unused_cursor(_: Cursor<Vec<u8>>) {}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use ime_core::EngineConfig;
 
-    #[test]
-    fn settings_json_roundtrips_all_tray_options() {
-        let mut eng = ImeEngine::empty(EngineConfig::default());
-        eng.config.prediction.enabled = false;
-        eng.config.prediction.sensitivity = PredictionSensitivity::Aggressive;
-        eng.config.decoder.smart_spacing = false;
-        eng.config.smart_punctuation = false;
-        eng.config.decoder.script_mode = ScriptMode::Traditional;
-        eng.config.decoder.fuzzy.z_zh = true;
-        eng.config.decoder.fuzzy.n_l = true;
-        eng.config.decoder.fuzzy.in_ing = true;
-
-        let mut pm = PopupModel::default();
-        pm.layout = PopupLayout::Vertical;
-        pm.theme = PopupTheme::Light;
-        pm.font_size = PopupFontSize::Large;
-
-        let json = serialize_settings_json(&eng, &pm, false, Some("0.7.0"), false, true);
-
-        let mut eng2 = ImeEngine::empty(EngineConfig::default());
-        let mut pm2 = PopupModel::default();
-        apply_settings_json(&mut eng2, Some(&mut pm2), &json);
-        let (auto_chk, notified) = parse_updater_settings_json(&json);
-        let (shift_tog, def_en) = parse_input_behavior_settings_json(&json);
-
-        assert!(!eng2.config.prediction.enabled);
-        assert_eq!(eng2.config.prediction.sensitivity, PredictionSensitivity::Aggressive);
-        assert!(!eng2.config.decoder.smart_spacing);
-        assert!(!eng2.config.smart_punctuation);
-        assert_eq!(eng2.config.decoder.script_mode, ScriptMode::Traditional);
-        assert!(eng2.config.decoder.fuzzy.z_zh);
-        assert!(!eng2.config.decoder.fuzzy.c_ch);
-        assert!(eng2.config.decoder.fuzzy.n_l);
-        assert!(eng2.config.decoder.fuzzy.in_ing);
-        assert_eq!(pm2.layout, PopupLayout::Vertical);
-        assert_eq!(pm2.theme, PopupTheme::Light);
-        assert_eq!(pm2.font_size, PopupFontSize::Large);
-        assert!(!auto_chk);
-        assert_eq!(notified.as_deref(), Some("0.7.0"));
-        assert!(!shift_tog);
-        assert!(def_en);
-
-        // Pretty-printed hand-edited JSON MUST also parse identically!
-        let pretty = "{\n  \"smart_punct\": false,\n  \"fuzzy_f_h\": true,\n  \"default_en_in_code\": true\n}";
-        let mut eng3 = ImeEngine::empty(EngineConfig::default());
-        apply_settings_json(&mut eng3, None, pretty);
-        assert!(!eng3.config.smart_punctuation);
-        assert!(eng3.config.decoder.fuzzy.f_h);
-        assert_eq!(parse_input_behavior_settings_json(pretty), (true, true));
-    }
-
-    #[test]
-    fn stale_reset_session_does_not_clobber_active_window() {
-        let shared = Arc::new(Mutex::new(SharedDaemonState {
+    fn dummy_shared() -> Arc<Mutex<SharedDaemonState>> {
+        Arc::new(Mutex::new(SharedDaemonState {
             engine: ImeEngine::with_builtin_seed(EngineConfig::default()),
             active_session_id: None,
             sessions: HashMap::new(),
@@ -1046,12 +1314,115 @@ mod tests {
             last_notified_version: None,
             shift_toggle: true,
             default_en_in_code: false,
-        }));
+            english_apps: Vec::new(),
+        }))
+    }
+
+    #[test]
+    fn settings_json_roundtrips_all_options() {
+        let mut eng = ImeEngine::empty(EngineConfig::default());
+        eng.config.prediction.enabled = false;
+        eng.config.prediction.sensitivity = PredictionSensitivity::Aggressive;
+        eng.config.decoder.smart_spacing = false;
+        eng.config.smart_punctuation = false;
+        eng.config.traditional_corner_quotes = false;
+        eng.config.inline_preview = true;
+        eng.config.decoder.emoji_candidates = false;
+        eng.config.decoder.expressive_helpers = false;
+        eng.config.page_size = 8;
+        eng.config.decoder.script_mode = ScriptMode::Traditional;
+        eng.config.decoder.fuzzy.z_zh = true;
+        eng.config.decoder.fuzzy.n_l = true;
+        eng.config.decoder.fuzzy.in_ing = true;
+
+        let mut pm = PopupModel::default();
+        pm.layout = PopupLayout::Vertical;
+        pm.theme = PopupTheme::Light;
+        pm.font_size = PopupFontSize::Large;
+        pm.page_size = 8;
+
+        let apps = vec!["blender.exe".to_string(), "vim.exe".to_string()];
+        let json = serialize_settings_json(&eng, &pm, false, Some("0.9.0"), false, true, &apps);
+
+        let mut eng2 = ImeEngine::empty(EngineConfig::default());
+        let mut pm2 = PopupModel::default();
+        apply_settings_json(&mut eng2, Some(&mut pm2), &json);
+        let (auto_chk, notified) = parse_updater_settings_json(&json);
+        let (shift_tog, def_en) = parse_input_behavior_settings_json(&json);
+        let apps2 = parse_english_apps_json(&json);
+
+        assert!(!eng2.config.prediction.enabled);
+        assert_eq!(eng2.config.prediction.sensitivity, PredictionSensitivity::Aggressive);
+        assert!(!eng2.config.decoder.smart_spacing);
+        assert!(!eng2.config.smart_punctuation);
+        assert!(!eng2.config.traditional_corner_quotes);
+        assert!(eng2.config.inline_preview);
+        assert!(!eng2.config.decoder.emoji_candidates);
+        assert!(!eng2.config.decoder.expressive_helpers);
+        assert_eq!(eng2.config.page_size, 8);
+        assert_eq!(pm2.page_size, 8);
+        assert_eq!(eng2.config.decoder.script_mode, ScriptMode::Traditional);
+        assert!(eng2.config.decoder.fuzzy.z_zh);
+        assert!(!eng2.config.decoder.fuzzy.c_ch);
+        assert!(eng2.config.decoder.fuzzy.n_l);
+        assert!(eng2.config.decoder.fuzzy.in_ing);
+        assert_eq!(pm2.layout, PopupLayout::Vertical);
+        assert_eq!(pm2.theme, PopupTheme::Light);
+        assert_eq!(pm2.font_size, PopupFontSize::Large);
+        assert!(!auto_chk);
+        assert_eq!(notified.as_deref(), Some("0.9.0"));
+        assert!(!shift_tog);
+        assert!(def_en);
+        assert_eq!(apps2, apps);
+
+        // Pretty-printed hand-edited JSON MUST also parse identically!
+        let pretty = "{\n  \"smart_punct\": false,\n  \"page_size\": 7,\n  \"fuzzy_f_h\": true,\n  \"default_en_in_code\": true\n}";
+        let mut eng3 = ImeEngine::empty(EngineConfig::default());
+        apply_settings_json(&mut eng3, None, pretty);
+        assert!(!eng3.config.smart_punctuation);
+        assert_eq!(eng3.config.page_size, 7);
+        assert!(eng3.config.decoder.fuzzy.f_h);
+        assert_eq!(parse_input_behavior_settings_json(pretty), (true, true));
+    }
+
+    #[test]
+    fn vertical_and_horizontal_layouts_map_arrows_intuitively() {
+        // Horizontal: Left/Right select, Up/Down page
+        assert_eq!(
+            map_win_key(0x27, None, 0, true, false, PopupLayout::Horizontal),
+            Some(KeyInput::SelectNext)
+        );
+        assert_eq!(
+            map_win_key(0x28, None, 0, true, false, PopupLayout::Horizontal),
+            Some(KeyInput::PageNext)
+        );
+        // Vertical: Up/Down select, Left/Right page!
+        assert_eq!(
+            map_win_key(0x28, None, 0, true, false, PopupLayout::Vertical),
+            Some(KeyInput::SelectNext)
+        );
+        assert_eq!(
+            map_win_key(0x26, None, 0, true, false, PopupLayout::Vertical),
+            Some(KeyInput::SelectPrev)
+        );
+        assert_eq!(
+            map_win_key(0x27, None, 0, true, false, PopupLayout::Vertical),
+            Some(KeyInput::PageNext)
+        );
+        assert_eq!(
+            map_win_key(0x25, None, 0, true, false, PopupLayout::Vertical),
+            Some(KeyInput::PagePrev)
+        );
+    }
+
+    #[test]
+    fn stale_reset_session_does_not_clobber_active_window() {
+        let shared = dummy_shared();
         let popup = Arc::new(Mutex::new(PopupModel::default()));
         let noop_ui: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
         let noop_menu: Arc<dyn Fn(i32, i32) + Send + Sync> = Arc::new(|_, _| {});
+        let noop_settings: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
 
-        // App A focuses and starts composing `wo`
         let _ = process_request(
             ClientRequest::FocusChanged {
                 session_id: 101,
@@ -1062,6 +1433,7 @@ mod tests {
             &popup,
             &noop_ui,
             &noop_menu,
+            &noop_settings,
         );
         for (vk, ch) in [(0x57, 'w'), (0x4F, 'o')] {
             let _ = process_request(
@@ -1075,10 +1447,10 @@ mod tests {
                 &popup,
                 &noop_ui,
                 &noop_menu,
+                &noop_settings,
             );
         }
 
-        // App B focuses and starts composing `ni`
         let _ = process_request(
             ClientRequest::FocusChanged {
                 session_id: 202,
@@ -1089,6 +1461,7 @@ mod tests {
             &popup,
             &noop_ui,
             &noop_menu,
+            &noop_settings,
         );
         for (vk, ch) in [(0x4E, 'n'), (0x49, 'i')] {
             let _ = process_request(
@@ -1102,21 +1475,21 @@ mod tests {
                 &popup,
                 &noop_ui,
                 &noop_menu,
+                &noop_settings,
             );
         }
         assert!(popup.lock().unwrap().visible);
         assert_eq!(shared.lock().unwrap().engine.raw_buffer(), "ni");
 
-        // Delayed OnKillThreadFocus from App A arrives AFTER App B is already typing!
         let _ = process_request(
             ClientRequest::ResetSession { session_id: 101 },
             &shared,
             &popup,
             &noop_ui,
             &noop_menu,
+            &noop_settings,
         );
 
-        // App B's composition and popup MUST remain completely intact!
         assert!(popup.lock().unwrap().visible);
         assert_eq!(shared.lock().unwrap().engine.raw_buffer(), "ni");
         assert!(!shared.lock().unwrap().sessions.contains_key(&101));
@@ -1124,26 +1497,11 @@ mod tests {
 
     #[test]
     fn direct_select_candidate_and_page_flip_work_without_sendinput() {
-        let shared = Arc::new(Mutex::new(SharedDaemonState {
-            engine: ImeEngine::with_builtin_seed(EngineConfig::default()),
-            active_session_id: None,
-            sessions: HashMap::new(),
-            caret_by_session: HashMap::new(),
-            callback_hwnd_by_session: HashMap::new(),
-            settings_path: PathBuf::from("nonexistent_settings.json"),
-            memory_path: PathBuf::from("nonexistent_memory.ime-mem"),
-            last_settings_mtime: None,
-            last_memory_mtime: None,
-            last_reload_check: Instant::now(),
-            commits_since_save: 0,
-            auto_check_updates: true,
-            last_notified_version: None,
-            shift_toggle: true,
-            default_en_in_code: false,
-        }));
+        let shared = dummy_shared();
         let popup = Arc::new(Mutex::new(PopupModel::default()));
         let noop_ui: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
         let noop_menu: Arc<dyn Fn(i32, i32) + Send + Sync> = Arc::new(|_, _| {});
+        let noop_settings: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
 
         let sid = 777u64;
         let _ = process_request(
@@ -1156,6 +1514,7 @@ mod tests {
             &popup,
             &noop_ui,
             &noop_menu,
+            &noop_settings,
         );
         let _ = process_request(
             ClientRequest::RegisterCallbackHwnd {
@@ -1166,10 +1525,10 @@ mod tests {
             &popup,
             &noop_ui,
             &noop_menu,
+            &noop_settings,
         );
         assert_eq!(shared.lock().unwrap().active_notify_hwnd(), Some(0x123456));
 
-        // Type `shi` and test direct in-daemon page flip (no SendInput!)
         for (vk, ch) in [(0x53, 's'), (0x48, 'h'), (0x49, 'i')] {
             let _ = process_request(
                 ClientRequest::KeyEvent {
@@ -1182,6 +1541,7 @@ mod tests {
                 &popup,
                 &noop_ui,
                 &noop_menu,
+                &noop_settings,
             );
         }
         if popup.lock().unwrap().total_pages > 1 {
@@ -1191,13 +1551,13 @@ mod tests {
             assert_eq!(popup.lock().unwrap().page_index, 0);
         }
 
-        // Reset, type 5-char Unicode hex `u4e2d`, and click candidate #0 via SelectCandidate!
         let _ = process_request(
             ClientRequest::ResetSession { session_id: sid },
             &shared,
             &popup,
             &noop_ui,
             &noop_menu,
+            &noop_settings,
         );
         for (vk, ch) in [(0x55, 'u'), (0x34, '4'), (0x45, 'e'), (0x32, '2'), (0x44, 'd')] {
             let _ = process_request(
@@ -1211,6 +1571,7 @@ mod tests {
                 &popup,
                 &noop_ui,
                 &noop_menu,
+                &noop_settings,
             );
         }
         let resp = process_request(
@@ -1222,6 +1583,7 @@ mod tests {
             &popup,
             &noop_ui,
             &noop_menu,
+            &noop_settings,
         );
         match resp {
             DaemonResponse::Action {
