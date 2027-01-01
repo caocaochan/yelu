@@ -52,11 +52,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     TME_LEAVE, TRACKMOUSEEVENT, VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, GetClientRect, GetWindowLongPtrW, PostMessageW,
-    RegisterClassExW, SetWindowLongPtrW, SetWindowPos, ShowWindow, CREATESTRUCTW, CS_HREDRAW,
-    CS_VREDRAW, GWLP_USERDATA, HWND_TOPMOST, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE, WM_APP,
-    WM_CREATE, WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
-    WM_PAINT, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, GetClientRect, GetWindowLongPtrW, LoadCursorW, PostMessageW,
+    RegisterClassExW, SetCursor, SetWindowLongPtrW, SetWindowPos, ShowWindow, CREATESTRUCTW,
+    CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTCLIENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND,
+    SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE, WM_APP, WM_CREATE, WM_DPICHANGED, WM_ERASEBKGND,
+    WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WNDCLASSEXW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 pub const WM_IME_UPDATE_UI: u32 = WM_APP + 1;
@@ -312,6 +313,7 @@ impl CandidatePopup {
             style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(popup_wnd_proc),
             hInstance: hinstance.into(),
+            hCursor: unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() },
             lpszClassName: class_name,
             ..Default::default()
         };
@@ -466,6 +468,25 @@ unsafe extern "system" fn popup_wnd_proc(
             LRESULT(0)
         }
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE),
+        WM_SETCURSOR => {
+            if (lparam.0 & 0xFFFF) as u32 == HTCLIENT {
+                let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const PopupState;
+                let over_clickable = if !ptr.is_null() {
+                    let st = unsafe { &*ptr };
+                    st.hovered_cand.is_some() || st.hovered_page_btn.is_some()
+                } else {
+                    false
+                };
+                let cursor_id = if over_clickable { IDC_HAND } else { IDC_ARROW };
+                if let Ok(hc) = unsafe { LoadCursorW(None, cursor_id) } {
+                    unsafe {
+                        SetCursor(hc);
+                    }
+                }
+                return LRESULT(1);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
         WM_ERASEBKGND => LRESULT(1),
         WM_DPICHANGED => {
             unsafe {
@@ -506,6 +527,16 @@ unsafe extern "system" fn popup_wnd_proc(
                 if new_cand != state.hovered_cand || new_page != state.hovered_page_btn {
                     state.hovered_cand = new_cand;
                     state.hovered_page_btn = new_page;
+                    let cursor_id = if new_cand.is_some() || new_page.is_some() {
+                        IDC_HAND
+                    } else {
+                        IDC_ARROW
+                    };
+                    if let Ok(hc) = unsafe { LoadCursorW(None, cursor_id) } {
+                        unsafe {
+                            SetCursor(hc);
+                        }
+                    }
                     unsafe {
                         let _ = InvalidateRect(hwnd, None, false);
                     }
