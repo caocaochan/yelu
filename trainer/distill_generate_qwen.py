@@ -41,6 +41,9 @@ CONVERSATIONAL_SEEDS = [
     ("<APP_CODE>", "部署到服务器后"), ("<APP_CODE>", "写完这个 PR"),
     ("<APP_GEN>", "人工智能的发展"), ("<APP_GEN>", "总的来说"),
     ("<APP_GEN>", "关于这个问题"), ("<APP_GEN>", "首先需要确认"),
+    ("<APP_DOC>", "本报告主要分析了"), ("<APP_DOC>", "综上所述，我们建议"),
+    ("<APP_DOC>", "在接下来的会议中"), ("<APP_DOC>", "根据最新统计数据"),
+    ("<APP_DOC>", "为了进一步提升效率"), ("<APP_DOC>", "具体实施方案如下"),
 ]
 
 SPAM_RE = re.compile(r"(老虎机|棋牌|博彩|赌场|娱乐城|时时彩|色情|代开发票|微信号|http://|https://)")
@@ -49,8 +52,11 @@ PUNCT_SET = set("，。！？：；.,!?:;")
 
 
 def sample_real_prefixes(raw_tsv: Path, n_samples: int) -> list[tuple[str, str]]:
-    """Sample diverse short real prefixes (4-14 chars) from `shards_v3/raw_docs.tsv` so Qwen2.5-3B
-    generates rich, diverse, natural continuations covering real user topics & slang."""
+    """Sample diverse short real prefixes (4-14 chars) ONLY from the training split
+    (strictly excluding the 2% validation holdout docs via deterministic hash) so
+    validation prefixes NEVER leak into `qwen_distill.bin`."""
+    import hashlib
+
     rng = random.Random(2027)
     out: list[tuple[str, str]] = []
     if not raw_tsv.exists():
@@ -65,6 +71,10 @@ def sample_real_prefixes(raw_tsv: Path, n_samples: int) -> list[tuple[str, str]]
             tag, text = parts
             text = text.strip()
             if len(text) < 20:
+                continue
+            # Exclude deterministic 2% validation bucket from distillation prompt mining
+            bucket = int(hashlib.blake2b(text[:120].encode("utf-8", "ignore"), digest_size=2).hexdigest(), 16) % 50
+            if bucket == 0:
                 continue
             # Pick a clean short clause starter (4..14 chars)
             pref = text[: rng.randint(5, 14)].strip()

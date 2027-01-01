@@ -20,10 +20,10 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpCrackUrl, WinHttpOpen, WinHttpOpenRequest,
     WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
-    WinHttpSendRequest, WinHttpSetOption, ICU_DECODE, URL_COMPONENTS,
+    WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts, ICU_DECODE, URL_COMPONENTS,
     WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_OPTION_REDIRECT_POLICY,
-    WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_ETAG,
-    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+    WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP, WINHTTP_QUERY_CONTENT_LENGTH,
+    WINHTTP_QUERY_ETAG, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
 };
 use windows::Win32::Security::Cryptography::{
     BCryptCloseAlgorithmProvider, BCryptCreateHash, BCryptDestroyHash, BCryptFinishHash,
@@ -108,6 +108,32 @@ pub struct UpdateManager {
     on_persist_notified: Arc<dyn Fn(&str) + Send + Sync>,
 }
 
+fn lock_inner(m: &Mutex<Inner>) -> std::sync::MutexGuard<'_, Inner> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Strictly validate release installer asset names so remote `latest.json` can never
+/// perform path traversal (`..`, `/`, `\`, `:`) or execute non-`.exe` payloads.
+pub fn is_safe_asset_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name.ends_with(".exe")
+        && !name.contains("..")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
+/// Strictly validate semver strings before interpolating into release URLs.
+pub fn is_safe_version(v: &str) -> bool {
+    parse_semver(v).is_some()
+        && !v.is_empty()
+        && v.len() <= 32
+        && !v.contains("..")
+        && v.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+}
+
 impl UpdateManager {
     pub fn new(
         auto_check: bool,
@@ -128,19 +154,19 @@ impl UpdateManager {
     }
 
     pub fn set_tray_hwnd(&self, hwnd: HWND) {
-        self.inner.lock().unwrap().tray_hwnd_raw = hwnd.0 as usize;
+        lock_inner(&self.inner).tray_hwnd_raw = hwnd.0 as usize;
     }
 
     pub fn set_auto_check(&self, enabled: bool) {
-        self.inner.lock().unwrap().auto_check = enabled;
+        lock_inner(&self.inner).auto_check = enabled;
     }
 
     pub fn auto_check(&self) -> bool {
-        self.inner.lock().unwrap().auto_check
+        lock_inner(&self.inner).auto_check
     }
 
     pub fn state(&self) -> UpdateState {
-        self.inner.lock().unwrap().state.clone()
+        lock_inner(&self.inner).state.clone()
     }
 
     /// Clean up leftover downloaded installers in `%LOCALAPPDATA%\Yelu\updates\` and start the
@@ -174,7 +200,7 @@ impl UpdateManager {
     /// Download, SHA-256 verify, and launch the available update installer (`/SILENT`) asynchronously.
     pub fn download_and_install_async(&self) {
         let avail = {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = lock_inner(&self.inner);
             if g.busy {
                 return;
             }
@@ -195,14 +221,14 @@ impl UpdateManager {
         thread::spawn(move || {
             let res = mgr.download_verify_and_launch(&avail);
             if let Err(err) = res {
-                let mut g = mgr.inner.lock().unwrap();
+                let mut g = lock_inner(&mgr.inner);
                 g.state = UpdateState::Error(err);
                 g.busy = false;
                 let hwnd = g.tray_hwnd_raw;
                 drop(g);
                 post_tray_event(hwnd, 2);
             } else {
-                let mut g = mgr.inner.lock().unwrap();
+                let mut g = lock_inner(&mgr.inner);
                 g.state = UpdateState::Installing {
                     version: avail.manifest.version.clone(),
                 };
@@ -213,7 +239,7 @@ impl UpdateManager {
 
     fn run_check_sync(&self, manual: bool) {
         let etag = {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = lock_inner(&self.inner);
             if g.busy {
                 return;
             }
@@ -228,7 +254,7 @@ impl UpdateManager {
         let fetch = winhttp_get_text(LATEST_MANIFEST_URL, etag.as_deref());
         match fetch {
             Ok(FetchText::NotModified) => {
-                let mut g = self.inner.lock().unwrap();
+                let mut g = lock_inner(&self.inner);
                 g.busy = false;
                 if manual {
                     g.state = UpdateState::UpToDate;
@@ -243,7 +269,7 @@ impl UpdateManager {
                         let install_dir = current_install_dir();
                         let chosen = choose_update_package(&manifest, &install_dir);
                         let (should_notify, hwnd) = {
-                            let mut g = self.inner.lock().unwrap();
+                            let mut g = lock_inner(&self.inner);
                             g.last_etag = new_etag;
                             let already = g.last_notified_version.as_deref()
                                 == Some(manifest.version.as_str());
@@ -259,7 +285,7 @@ impl UpdateManager {
                             post_tray_event(hwnd, if manual { 2 } else { 1 });
                         }
                     } else {
-                        let mut g = self.inner.lock().unwrap();
+                        let mut g = lock_inner(&self.inner);
                         g.last_etag = new_etag;
                         g.state = UpdateState::UpToDate;
                         g.busy = false;
@@ -270,7 +296,7 @@ impl UpdateManager {
                         }
                     }
                 } else {
-                    let mut g = self.inner.lock().unwrap();
+                    let mut g = lock_inner(&self.inner);
                     g.busy = false;
                     if manual {
                         g.state = UpdateState::Error("Invalid release manifest".into());
@@ -281,7 +307,7 @@ impl UpdateManager {
                 }
             }
             Err(e) => {
-                let mut g = self.inner.lock().unwrap();
+                let mut g = lock_inner(&self.inner);
                 g.busy = false;
                 if manual {
                     g.state = UpdateState::Error(e);
@@ -294,6 +320,12 @@ impl UpdateManager {
     }
 
     fn download_verify_and_launch(&self, avail: &AvailableUpdate) -> Result<(), String> {
+        if !is_safe_asset_name(&avail.asset_name) {
+            return Err("Rejected unsafe update asset name".into());
+        }
+        if !is_safe_version(&avail.manifest.version) {
+            return Err("Rejected unsafe update version string".into());
+        }
         let dir = updates_cache_dir();
         fs::create_dir_all(&dir).map_err(|e| format!("create updates dir: {e}"))?;
 
@@ -302,7 +334,9 @@ impl UpdateManager {
 
         let url = format!(
             "{}/v{}/{}",
-            RELEASE_DOWNLOAD_BASE, avail.manifest.version, avail.asset_name
+            RELEASE_DOWNLOAD_BASE,
+            avail.manifest.version.trim_start_matches(['v', 'V']),
+            avail.asset_name
         );
 
         let is_patch = avail.kind == UpdateKind::Patch;
@@ -318,17 +352,24 @@ impl UpdateManager {
         if need_download {
             let _ = fs::remove_file(&part_path);
             let dl = winhttp_download_file(&url, &part_path, avail.expected_size, |pct| {
-                if let Ok(mut g) = inner_ref.lock() {
-                    g.state = UpdateState::Downloading {
-                        version: ver.clone(),
-                        percent: pct,
-                        is_patch,
-                    };
-                }
+                let mut g = lock_inner(&inner_ref);
+                g.state = UpdateState::Downloading {
+                    version: ver.clone(),
+                    percent: pct,
+                    is_patch,
+                };
             });
             if let Err(e) = dl {
                 let _ = fs::remove_file(&part_path);
                 return Err(e);
+            }
+
+            if avail.expected_size > 0 {
+                let actual_size = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
+                if actual_size != avail.expected_size {
+                    let _ = fs::remove_file(&part_path);
+                    return Err("Downloaded size mismatch — file discarded".into());
+                }
             }
 
             let actual_hash =
@@ -432,8 +473,8 @@ pub fn choose_update_package(manifest: &UpdateManifest, install_dir: &Path) -> A
 }
 
 fn asset_hash_matches(path: &Path, expected_hex: &str) -> bool {
-    if expected_hex.is_empty() {
-        return true;
+    if expected_hex.len() != 64 || !expected_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
     }
     match sha256_file(path) {
         Ok(actual) => actual.eq_ignore_ascii_case(expected_hex),
@@ -458,62 +499,175 @@ pub fn is_newer_version(remote: &str, local: &str) -> bool {
     }
 }
 
-/// Parse flat `latest.json` without pulling in serde/serde_json.
+/// Parse flat `latest.json` using a proper string-aware key/value scanner without serde.
 pub fn parse_manifest_json(json: &str) -> Option<UpdateManifest> {
-    let version = extract_json_string(json, "version")?;
-    let full_asset = extract_json_string(json, "full_asset")?;
-    let full_sha256 = extract_json_string(json, "full_sha256")?;
+    let fields = parse_flat_json_object(json);
+    let version = fields.get("version")?.as_str()?.to_string();
+    let full_asset = fields.get("full_asset")?.as_str()?.to_string();
+    let full_sha256 = fields.get("full_sha256")?.as_str()?.to_string();
+    if !is_safe_version(&version) || !is_safe_asset_name(&full_asset) {
+        return None;
+    }
     if full_sha256.len() != 64 || !full_sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
+    let patch_asset = fields
+        .get("patch_asset")
+        .and_then(JsonVal::as_str)
+        .filter(|s| is_safe_asset_name(s))
+        .unwrap_or_default()
+        .to_string();
     Some(UpdateManifest {
         version,
         full_asset,
         full_sha256,
-        full_size: extract_json_u64(json, "full_size").unwrap_or(0),
-        patch_asset: extract_json_string(json, "patch_asset").unwrap_or_default(),
-        patch_sha256: extract_json_string(json, "patch_sha256").unwrap_or_default(),
-        patch_size: extract_json_u64(json, "patch_size").unwrap_or(0),
-        dict_sha256: extract_json_string(json, "dict_sha256").unwrap_or_default(),
-        model_sha256: extract_json_string(json, "model_sha256").unwrap_or_default(),
-        font_p1_sha256: extract_json_string(json, "font_p1_sha256").unwrap_or_default(),
-        font_p2_sha256: extract_json_string(json, "font_p2_sha256").unwrap_or_default(),
+        full_size: fields.get("full_size").and_then(JsonVal::as_u64).unwrap_or(0),
+        patch_asset,
+        patch_sha256: fields
+            .get("patch_sha256")
+            .and_then(JsonVal::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        patch_size: fields.get("patch_size").and_then(JsonVal::as_u64).unwrap_or(0),
+        dict_sha256: fields
+            .get("dict_sha256")
+            .and_then(JsonVal::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        model_sha256: fields
+            .get("model_sha256")
+            .and_then(JsonVal::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        font_p1_sha256: fields
+            .get("font_p1_sha256")
+            .and_then(JsonVal::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        font_p2_sha256: fields
+            .get("font_p2_sha256")
+            .and_then(JsonVal::as_str)
+            .unwrap_or_default()
+            .to_string(),
     })
 }
 
-fn extract_json_string(json: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\"");
-    let pos = json.find(&needle)?;
-    let rest = &json[pos + needle.len()..];
-    let colon = rest.find(':')?;
-    let after = rest[colon + 1..].trim_start();
-    if !after.starts_with('"') {
-        return None;
-    }
-    let mut out = String::new();
-    let mut chars = after[1..].chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '"' => return Some(out),
-            '\\' => {
-                if let Some(esc) = chars.next() {
-                    out.push(esc);
-                }
-            }
-            _ => out.push(c),
-        }
-    }
-    None
+enum JsonVal {
+    Str(String),
+    Num(u64),
+    Other,
 }
 
-fn extract_json_u64(json: &str, key: &str) -> Option<u64> {
-    let needle = format!("\"{key}\"");
-    let pos = json.find(&needle)?;
-    let rest = &json[pos + needle.len()..];
-    let colon = rest.find(':')?;
-    let after = rest[colon + 1..].trim_start();
-    let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
-    digits.parse::<u64>().ok()
+impl JsonVal {
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            JsonVal::Str(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+    fn as_u64(&self) -> Option<u64> {
+        match self {
+            JsonVal::Num(n) => Some(*n),
+            _ => None,
+        }
+    }
+}
+
+fn parse_flat_json_object(json: &str) -> std::collections::HashMap<String, JsonVal> {
+    let mut map = std::collections::HashMap::new();
+    let bytes = json.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+
+    let skip_ws = |idx: &mut usize| {
+        while *idx < n && bytes[*idx].is_ascii_whitespace() {
+            *idx += 1;
+        }
+    };
+    let read_json_str = |idx: &mut usize| -> Option<String> {
+        if *idx >= n || bytes[*idx] != b'"' {
+            return None;
+        }
+        *idx += 1;
+        let mut out = String::new();
+        while *idx < n {
+            let b = bytes[*idx];
+            *idx += 1;
+            if b == b'"' {
+                return Some(out);
+            }
+            if b == b'\\' && *idx < n {
+                let esc = bytes[*idx];
+                *idx += 1;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    _ => out.push(esc as char),
+                }
+            } else {
+                // Handle UTF-8 slices properly
+                let start = *idx - 1;
+                let ch = json[start..].chars().next()?;
+                out.push(ch);
+                *idx = start + ch.len_utf8();
+            }
+        }
+        None
+    };
+
+    skip_ws(&mut i);
+    if i >= n || bytes[i] != b'{' {
+        return map;
+    }
+    i += 1;
+    while i < n {
+        skip_ws(&mut i);
+        if i >= n || bytes[i] == b'}' {
+            break;
+        }
+        if bytes[i] == b',' {
+            i += 1;
+            continue;
+        }
+        let Some(key) = read_json_str(&mut i) else {
+            break;
+        };
+        skip_ws(&mut i);
+        if i >= n || bytes[i] != b':' {
+            break;
+        }
+        i += 1;
+        skip_ws(&mut i);
+        if i >= n {
+            break;
+        }
+        let val = if bytes[i] == b'"' {
+            match read_json_str(&mut i) {
+                Some(s) => JsonVal::Str(s),
+                None => break,
+            }
+        } else if bytes[i].is_ascii_digit() {
+            let start = i;
+            while i < n && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            json[start..i]
+                .parse::<u64>()
+                .map(JsonVal::Num)
+                .unwrap_or(JsonVal::Other)
+        } else {
+            while i < n && !matches!(bytes[i], b',' | b'}') {
+                i += 1;
+            }
+            JsonVal::Other
+        };
+        map.insert(key, val);
+    }
+    map
 }
 
 /// Streaming SHA-256 hash of a file using built-in Windows CNG (`BCrypt`).
@@ -627,6 +781,9 @@ fn open_winhttp_request(
     etag: Option<&str>,
 ) -> Result<(*mut std::ffi::c_void, *mut std::ffi::c_void, *mut std::ffi::c_void), String> {
     let parsed = crack_url(url)?;
+    if !parsed.is_https {
+        return Err("Refusing non-HTTPS update URL".into());
+    }
     unsafe {
         let session = WinHttpOpen(
             w!("YeluUpdater/1.0"),
@@ -638,7 +795,10 @@ fn open_winhttp_request(
         if session.is_null() {
             return Err("WinHttpOpen failed".into());
         }
-        let redirect_policy: u32 = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+        // Prevent stalled connections from hanging the updater busy-flag forever.
+        let _ = WinHttpSetTimeouts(session, 10_000, 10_000, 15_000, 30_000);
+        // Never downgrade HTTPS -> HTTP on redirects!
+        let redirect_policy: u32 = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
         let _ = WinHttpSetOption(
             Some(session),
             WINHTTP_OPTION_REDIRECT_POLICY,
@@ -961,6 +1121,22 @@ mod tests {
         let picked2 = choose_update_package(&manifest, &tmp);
         assert_eq!(picked2.kind, UpdateKind::Full);
         assert_eq!(picked2.asset_name, "Yelu-Setup-0.8.0.exe");
+
+        // When manifest omits an asset hash -> refuse binary-only Patch (must use Full!).
+        let mut missing_hash_manifest = manifest.clone();
+        missing_hash_manifest.model_sha256.clear();
+        let picked3 = choose_update_package(&missing_hash_manifest, &tmp);
+        assert_eq!(picked3.kind, UpdateKind::Full);
+
+        // Reject path-traversal asset names in manifest!
+        let bad_json = format!(
+            r#"{{"version":"0.8.0","full_asset":"..\\..\\evil.exe","full_sha256":"{h_full}"}}"#
+        );
+        assert!(parse_manifest_json(&bad_json).is_none());
+        assert!(!is_safe_asset_name("../evil.exe"));
+        assert!(!is_safe_asset_name("a/b.exe"));
+        assert!(!is_safe_asset_name("payload.bat"));
+        assert!(is_safe_asset_name("Yelu-Setup-0.8.1.exe"));
 
         let _ = fs::remove_dir_all(&tmp);
     }

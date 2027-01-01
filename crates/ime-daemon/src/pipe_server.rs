@@ -14,28 +14,37 @@ use ime_core::memory::PersonalMemory;
 use ime_core::predictor::PredictionSensitivity;
 use ime_core::script::ScriptMode;
 use ime_core::{EngineOutcome, ImeEngine, KeyInput, SessionState};
-use ime_ipc::{CandidateView, ClientRequest, DaemonResponse, DEFAULT_PIPE_NAME};
-use windows::core::{w, PCWSTR};
+use ime_ipc::{current_session_pipe_name, CandidateView, ClientRequest, DaemonResponse};
+use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL};
 use windows::Win32::Security::Authorization::{
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
-use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+use windows::Win32::Security::{
+    GetTokenInformation, TokenUser, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY,
+    TOKEN_USER,
+};
 use windows::Win32::Storage::FileSystem::{
     ReadFile, WriteFile, PIPE_ACCESS_DUPLEX,
 };
 use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
-    PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 use crate::popup::{PopupFontSize, PopupLayout, PopupModel, PopupTheme};
+
+pub fn lock_or_recover<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 pub struct SharedDaemonState {
     pub engine: ImeEngine,
     pub active_session_id: Option<u64>,
     pub sessions: HashMap<u64, SessionState>,
-    pub caret_by_session: HashMap<u64, (i32, i32)>,
+    /// Per-session caret bounding box `(x, y, width, height)` in physical screen pixels.
+    pub caret_by_session: HashMap<u64, (i32, i32, i32, i32)>,
     pub callback_hwnd_by_session: HashMap<u64, u64>,
     pub settings_path: PathBuf,
     pub memory_path: PathBuf,
@@ -45,6 +54,8 @@ pub struct SharedDaemonState {
     pub commits_since_save: usize,
     pub auto_check_updates: bool,
     pub last_notified_version: Option<String>,
+    pub shift_toggle: bool,
+    pub default_en_in_code: bool,
 }
 
 impl SharedDaemonState {
@@ -59,6 +70,8 @@ impl SharedDaemonState {
             if self.sessions.len() >= 64 {
                 if let Some(&evict) = self.sessions.keys().next() {
                     self.sessions.remove(&evict);
+                    self.caret_by_session.remove(&evict);
+                    self.callback_hwnd_by_session.remove(&evict);
                 }
             }
             self.sessions.insert(prev_id, prev);
@@ -89,8 +102,11 @@ impl SharedDaemonState {
                 if self.last_settings_mtime != Some(mt) {
                     self.last_settings_mtime = Some(mt);
                     if let Ok(text) = std::fs::read_to_string(&self.settings_path) {
-                        let mut pm = popup_model.lock().unwrap();
+                        let mut pm = lock_or_recover(popup_model);
                         apply_settings_json(&mut self.engine, Some(&mut pm), &text);
+                        let (st, dec) = parse_input_behavior_settings_json(&text);
+                        self.shift_toggle = st;
+                        self.default_en_in_code = dec;
                     }
                 }
             }
@@ -124,108 +140,183 @@ impl SharedDaemonState {
     }
 }
 
-pub fn apply_settings_json(engine: &mut ImeEngine, popup: Option<&mut PopupModel>, json: &str) {
-    if json.contains("\"pred_enabled\":false") {
-        engine.config.prediction.enabled = false;
-    } else if json.contains("\"pred_enabled\":true") {
-        engine.config.prediction.enabled = true;
-    }
-    if json.contains("\"pred_sensitivity\":\"off\"") {
-        engine.config.prediction.sensitivity = PredictionSensitivity::Off;
-    } else if json.contains("\"pred_sensitivity\":\"conservative\"") {
-        engine.config.prediction.sensitivity = PredictionSensitivity::Conservative;
-    } else if json.contains("\"pred_sensitivity\":\"balanced\"") {
-        engine.config.prediction.sensitivity = PredictionSensitivity::Balanced;
-    } else if json.contains("\"pred_sensitivity\":\"aggressive\"") {
-        engine.config.prediction.sensitivity = PredictionSensitivity::Aggressive;
-    }
-    if json.contains("\"smart_spacing\":false") {
-        engine.config.decoder.smart_spacing = false;
-        engine.config.prediction.smart_spacing = false;
-    } else if json.contains("\"smart_spacing\":true") {
-        engine.config.decoder.smart_spacing = true;
-        engine.config.prediction.smart_spacing = true;
-    }
-    if json.contains("\"smart_punct\":false") {
-        engine.config.smart_punctuation = false;
-    } else if json.contains("\"smart_punct\":true") {
-        engine.config.smart_punctuation = true;
-    }
-    if json.contains("\"script_mode\":\"traditional\"") {
-        engine.config.decoder.script_mode = ScriptMode::Traditional;
-    } else if json.contains("\"script_mode\":\"both\"") {
-        engine.config.decoder.script_mode = ScriptMode::Both;
-    } else if json.contains("\"script_mode\":\"simplified\"") {
-        engine.config.decoder.script_mode = ScriptMode::Simplified;
-    }
+/// Whitespace-tolerant, string-aware flat JSON parser for `settings.json` (tolerates pretty-printed
+/// or hand-edited files cleanly without pulling in serde).
+fn parse_settings_map(json: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let bytes = json.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
 
-    // Smart Fuzzy Pinyin toggles
-    let parse_bool = |key: &str, current: bool| -> bool {
-        if json.contains(&format!("\"{key}\":true")) {
-            true
-        } else if json.contains(&format!("\"{key}\":false")) {
-            false
-        } else {
-            current
+    let skip_ws = |idx: &mut usize| {
+        while *idx < n && bytes[*idx].is_ascii_whitespace() {
+            *idx += 1;
         }
     };
+    let read_str = |idx: &mut usize| -> Option<String> {
+        if *idx >= n || bytes[*idx] != b'"' {
+            return None;
+        }
+        *idx += 1;
+        let mut out = String::new();
+        while *idx < n {
+            let b = bytes[*idx];
+            *idx += 1;
+            if b == b'"' {
+                return Some(out);
+            }
+            if b == b'\\' && *idx < n {
+                let esc = bytes[*idx];
+                *idx += 1;
+                out.push(esc as char);
+            } else {
+                let start = *idx - 1;
+                let ch = json[start..].chars().next()?;
+                out.push(ch);
+                *idx = start + ch.len_utf8();
+            }
+        }
+        None
+    };
+
+    skip_ws(&mut i);
+    if i >= n || bytes[i] != b'{' {
+        return map;
+    }
+    i += 1;
+    while i < n {
+        skip_ws(&mut i);
+        if i >= n || bytes[i] == b'}' {
+            break;
+        }
+        if bytes[i] == b',' {
+            i += 1;
+            continue;
+        }
+        let Some(key) = read_str(&mut i) else {
+            break;
+        };
+        skip_ws(&mut i);
+        if i >= n || bytes[i] != b':' {
+            break;
+        }
+        i += 1;
+        skip_ws(&mut i);
+        if i >= n {
+            break;
+        }
+        let val = if bytes[i] == b'"' {
+            match read_str(&mut i) {
+                Some(s) => s,
+                None => break,
+            }
+        } else {
+            let start = i;
+            while i < n && !matches!(bytes[i], b',' | b'}') && !bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            json[start..i].to_string()
+        };
+        map.insert(key, val);
+    }
+    map
+}
+
+pub fn apply_settings_json(engine: &mut ImeEngine, popup: Option<&mut PopupModel>, json: &str) {
+    let map = parse_settings_map(json);
+    let get_bool = |key: &str, current: bool| -> bool {
+        match map.get(key).map(|s| s.as_str()) {
+            Some("true") => true,
+            Some("false") => false,
+            _ => current,
+        }
+    };
+
+    engine.config.prediction.enabled = get_bool("pred_enabled", engine.config.prediction.enabled);
+    if let Some(s) = map.get("pred_sensitivity") {
+        engine.config.prediction.sensitivity = match s.as_str() {
+            "off" => PredictionSensitivity::Off,
+            "conservative" => PredictionSensitivity::Conservative,
+            "balanced" => PredictionSensitivity::Balanced,
+            "aggressive" => PredictionSensitivity::Aggressive,
+            _ => engine.config.prediction.sensitivity,
+        };
+    }
+    let spacing = get_bool("smart_spacing", engine.config.decoder.smart_spacing);
+    engine.config.decoder.smart_spacing = spacing;
+    engine.config.prediction.smart_spacing = spacing;
+    engine.config.smart_punctuation = get_bool("smart_punct", engine.config.smart_punctuation);
+
+    if let Some(s) = map.get("script_mode") {
+        engine.config.decoder.script_mode = ScriptMode::parse(s);
+    }
+
     let fz = &mut engine.config.decoder.fuzzy;
-    fz.z_zh = parse_bool("fuzzy_z_zh", fz.z_zh);
-    fz.c_ch = parse_bool("fuzzy_c_ch", fz.c_ch);
-    fz.s_sh = parse_bool("fuzzy_s_sh", fz.s_sh);
-    fz.n_l = parse_bool("fuzzy_n_l", fz.n_l);
-    fz.an_ang = parse_bool("fuzzy_an_ang", fz.an_ang);
-    fz.en_eng = parse_bool("fuzzy_en_eng", fz.en_eng);
-    fz.in_ing = parse_bool("fuzzy_in_ing", fz.in_ing);
+    fz.z_zh = get_bool("fuzzy_z_zh", fz.z_zh);
+    fz.c_ch = get_bool("fuzzy_c_ch", fz.c_ch);
+    fz.s_sh = get_bool("fuzzy_s_sh", fz.s_sh);
+    fz.n_l = get_bool("fuzzy_n_l", fz.n_l);
+    fz.f_h = get_bool("fuzzy_f_h", fz.f_h);
+    fz.r_l = get_bool("fuzzy_r_l", fz.r_l);
+    fz.an_ang = get_bool("fuzzy_an_ang", fz.an_ang);
+    fz.en_eng = get_bool("fuzzy_en_eng", fz.en_eng);
+    fz.in_ing = get_bool("fuzzy_in_ing", fz.in_ing);
 
     // Popup appearance settings (hot-reloaded live!)
     if let Some(pm) = popup {
-        if json.contains("\"popup_layout\":\"vertical\"") {
-            pm.layout = PopupLayout::Vertical;
-        } else if json.contains("\"popup_layout\":\"horizontal\"") {
-            pm.layout = PopupLayout::Horizontal;
+        if let Some(s) = map.get("popup_layout") {
+            match s.as_str() {
+                "vertical" => pm.layout = PopupLayout::Vertical,
+                "horizontal" => pm.layout = PopupLayout::Horizontal,
+                _ => {}
+            }
         }
-        if json.contains("\"popup_theme\":\"dark\"") {
-            pm.theme = PopupTheme::Dark;
-        } else if json.contains("\"popup_theme\":\"light\"") {
-            pm.theme = PopupTheme::Light;
-        } else if json.contains("\"popup_theme\":\"auto\"") {
-            pm.theme = PopupTheme::Auto;
+        if let Some(s) = map.get("popup_theme") {
+            match s.as_str() {
+                "dark" => pm.theme = PopupTheme::Dark,
+                "light" => pm.theme = PopupTheme::Light,
+                "auto" => pm.theme = PopupTheme::Auto,
+                _ => {}
+            }
         }
-        if json.contains("\"popup_font_size\":\"small\"") {
-            pm.font_size = PopupFontSize::Small;
-        } else if json.contains("\"popup_font_size\":\"large\"") {
-            pm.font_size = PopupFontSize::Large;
-        } else if json.contains("\"popup_font_size\":\"medium\"") {
-            pm.font_size = PopupFontSize::Medium;
+        if let Some(s) = map.get("popup_font_size") {
+            match s.as_str() {
+                "small" => pm.font_size = PopupFontSize::Small,
+                "medium" => pm.font_size = PopupFontSize::Medium,
+                "large" => pm.font_size = PopupFontSize::Large,
+                _ => {}
+            }
         }
     }
+}
+
+/// Parse `shift_toggle` (default `true`) and `default_en_in_code` (default `false`) from `settings.json`.
+pub fn parse_input_behavior_settings_json(json: &str) -> (bool, bool) {
+    let map = parse_settings_map(json);
+    let shift_toggle = map.get("shift_toggle").map(|s| s.as_str()) != Some("false");
+    let default_en_in_code = map.get("default_en_in_code").map(|s| s.as_str()) == Some("true");
+    (shift_toggle, default_en_in_code)
 }
 
 /// Parse `auto_check_updates` (defaults to `true`) and `last_notified_version` from `settings.json`.
 pub fn parse_updater_settings_json(json: &str) -> (bool, Option<String>) {
-    let auto_check = if json.contains("\"auto_check_updates\":false") {
-        false
-    } else {
-        true
-    };
-    let last_notified = extract_string_field(json, "last_notified_version").filter(|s| !s.is_empty());
+    let map = parse_settings_map(json);
+    let auto_check = map.get("auto_check_updates").map(|s| s.as_str()) != Some("false");
+    let last_notified = map
+        .get("last_notified_version")
+        .filter(|s| !s.is_empty())
+        .cloned();
     (auto_check, last_notified)
 }
 
-fn extract_string_field(json: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\":\"");
-    let start = json.find(&needle)? + needle.len();
-    let end = json[start..].find('"')?;
-    Some(json[start..start + end].to_string())
-}
-
-/// Serialize active engine + popup + updater preferences to `%APPDATA%\Yelu\settings.json`.
+/// Serialize active engine + popup + behavior + updater preferences to `%APPDATA%\Yelu\settings.json`.
 pub fn serialize_settings_json(
     engine: &ImeEngine,
     pm: &PopupModel,
     auto_check_updates: bool,
     last_notified_version: Option<&str>,
+    shift_toggle: bool,
+    default_en_in_code: bool,
 ) -> String {
     let sens = match engine.config.prediction.sensitivity {
         PredictionSensitivity::Off => "off",
@@ -260,11 +351,15 @@ pub fn serialize_settings_json(
 \"pred_sensitivity\":\"{}\",\
 \"smart_spacing\":{},\
 \"smart_punct\":{},\
+\"shift_toggle\":{},\
+\"default_en_in_code\":{},\
 \"script_mode\":\"{}\",\
 \"fuzzy_z_zh\":{},\
 \"fuzzy_c_ch\":{},\
 \"fuzzy_s_sh\":{},\
 \"fuzzy_n_l\":{},\
+\"fuzzy_f_h\":{},\
+\"fuzzy_r_l\":{},\
 \"fuzzy_an_ang\":{},\
 \"fuzzy_en_eng\":{},\
 \"fuzzy_in_ing\":{},\
@@ -278,11 +373,15 @@ pub fn serialize_settings_json(
         sens,
         engine.config.decoder.smart_spacing,
         engine.config.smart_punctuation,
+        shift_toggle,
+        default_en_in_code,
         script,
         fz.z_zh,
         fz.c_ch,
         fz.s_sh,
         fz.n_l,
+        fz.f_h,
+        fz.r_l,
         fz.an_ang,
         fz.en_eng,
         fz.in_ing,
@@ -294,7 +393,7 @@ pub fn serialize_settings_json(
     )
 }
 
-/// Spawn the background Named Pipe listener thread.
+/// Spawn the background Named Pipe listener thread (per-Windows-session scoped & local-only).
 pub fn spawn_pipe_server(
     shared: Arc<Mutex<SharedDaemonState>>,
     popup_model: Arc<Mutex<PopupModel>>,
@@ -302,7 +401,8 @@ pub fn spawn_pipe_server(
     show_menu: Arc<dyn Fn(i32, i32) + Send + Sync>,
 ) {
     thread::spawn(move || {
-        let pipe_wide: Vec<u16> = DEFAULT_PIPE_NAME
+        let pipe_name = current_session_pipe_name();
+        let pipe_wide: Vec<u16> = pipe_name
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
@@ -348,14 +448,49 @@ pub fn spawn_pipe_server(
     });
 }
 
+fn current_user_sid_string() -> Option<String> {
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).ok()?;
+        let mut needed = 0u32;
+        let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
+        if needed == 0 {
+            let _ = CloseHandle(token);
+            return None;
+        }
+        let mut buf = vec![0u8; needed as usize];
+        let ok = GetTokenInformation(
+            token,
+            TokenUser,
+            Some(buf.as_mut_ptr() as *mut _),
+            needed,
+            &mut needed,
+        );
+        let _ = CloseHandle(token);
+        ok.ok()?;
+        let tu = &*(buf.as_ptr() as *const TOKEN_USER);
+        let mut sid_pwstr = PWSTR::null();
+        ConvertSidToStringSidW(tu.User.Sid, &mut sid_pwstr).ok()?;
+        let res = sid_pwstr.to_string().ok();
+        let _ = LocalFree(HLOCAL(sid_pwstr.0 as *mut _));
+        res
+    }
+}
+
 fn create_appcontainer_pipe(pipe_wide: &[u16]) -> windows::core::Result<HANDLE> {
-    // Allow SYSTEM (SY), Administrators (BA), Authenticated Users (AU), and ALL APPLICATION PACKAGES (AC / UWP),
-    // PLUS Low Mandatory Integrity Label (S:(ML;;NW;;;LW)) so UWP/AppContainer/Medium apps can always connect!
-    let sddl = w!("D:(A;;GRGW;;;SY)(A;;GRGW;;;BA)(A;;GRGW;;;AU)(A;;GRGW;;;AC)S:(ML;;NW;;;LW)");
+    // Restrict DACL strictly to SYSTEM (SY), Administrators (BA), the current logged-in user's SID
+    // (instead of broad Authenticated Users `AU`), and ALL APPLICATION PACKAGES (AC / UWP),
+    // PLUS Low Mandatory Integrity Label (S:(ML;;NW;;;LW)) and `PIPE_REJECT_REMOTE_CLIENTS`!
+    let user_ace = match current_user_sid_string() {
+        Some(sid) => format!("(A;;GRGW;;;{sid})"),
+        None => "(A;;GRGW;;;AU)".to_string(),
+    };
+    let sddl_str = format!("D:(A;;GRGW;;;SY)(A;;GRGW;;;BA){user_ace}(A;;GRGW;;;AC)S:(ML;;NW;;;LW)");
+    let sddl_wide: Vec<u16> = sddl_str.encode_utf16().chain(std::iter::once(0)).collect();
     let mut sd = PSECURITY_DESCRIPTOR::default();
     unsafe {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            sddl,
+            PCWSTR(sddl_wide.as_ptr()),
             SDDL_REVISION_1,
             &mut sd,
             None,
@@ -372,7 +507,7 @@ fn create_appcontainer_pipe(pipe_wide: &[u16]) -> windows::core::Result<HANDLE> 
         CreateNamedPipeW(
             PCWSTR(pipe_wide.as_ptr()),
             PIPE_ACCESS_DUPLEX,
-            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
             PIPE_UNLIMITED_INSTANCES,
             16 * 1024,
             16 * 1024,
@@ -429,31 +564,103 @@ fn process_request(
             show_menu(x, y);
             DaemonResponse::Pong
         }
+        ClientRequest::QueryConfig => {
+            let mut st = lock_or_recover(shared);
+            st.maybe_hot_reload(popup_model);
+            DaemonResponse::Config {
+                smart_punctuation: st.engine.config.smart_punctuation,
+                shift_toggle: st.shift_toggle,
+                default_en_in_code: st.default_en_in_code,
+            }
+        }
+        ClientRequest::ToggleSmartPunct { session_id } => {
+            let (smart_punct, shift_toggle, default_en_in_code, caret) = {
+                let mut st = lock_or_recover(shared);
+                st.activate_session(session_id);
+                st.engine.config.smart_punctuation = !st.engine.config.smart_punctuation;
+                let sp = st.engine.config.smart_punctuation;
+                let pm = lock_or_recover(popup_model);
+                let json = serialize_settings_json(
+                    &st.engine,
+                    &pm,
+                    st.auto_check_updates,
+                    st.last_notified_version.as_deref(),
+                    st.shift_toggle,
+                    st.default_en_in_code,
+                );
+                drop(pm);
+                if let Some(parent) = st.settings_path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if std::fs::write(&st.settings_path, json).is_ok() {
+                    st.last_settings_mtime = std::fs::metadata(&st.settings_path)
+                        .ok()
+                        .and_then(|m| m.modified().ok());
+                }
+                let caret = st
+                    .caret_by_session
+                    .get(&session_id)
+                    .copied()
+                    .unwrap_or((160, 160, 1, 20));
+                (sp, st.shift_toggle, st.default_en_in_code, caret)
+            };
+            {
+                let mut pm = lock_or_recover(popup_model);
+                pm.caret_x = caret.0;
+                pm.caret_y = caret.1;
+                pm.caret_h = caret.3;
+                pm.hud_label = Some(if smart_punct { "标点 。".into() } else { "标点 .".into() });
+                pm.hud_expires_at = Some(Instant::now() + Duration::from_millis(950));
+            }
+            notify_ui();
+            DaemonResponse::Config {
+                smart_punctuation: smart_punct,
+                shift_toggle,
+                default_en_in_code,
+            }
+        }
+        ClientRequest::ShowModeHud { session_id, label } => {
+            let caret = {
+                let st = lock_or_recover(shared);
+                st.caret_by_session
+                    .get(&session_id)
+                    .copied()
+                    .unwrap_or((160, 160, 1, 20))
+            };
+            {
+                let mut pm = lock_or_recover(popup_model);
+                pm.caret_x = caret.0;
+                pm.caret_y = caret.1;
+                pm.caret_h = caret.3;
+                pm.hud_label = Some(label);
+                pm.hud_expires_at = Some(Instant::now() + Duration::from_millis(900));
+            }
+            notify_ui();
+            DaemonResponse::Pong
+        }
         ClientRequest::SurroundingText {
             session_id,
             text_before_caret,
         } => {
-            if let Ok(mut st) = shared.lock() {
-                if st.active_session_id.is_none() || st.active_session_id == Some(session_id) {
-                    st.activate_session(session_id);
-                    st.engine.set_surrounding_text(&text_before_caret);
-                }
+            let mut st = lock_or_recover(shared);
+            if st.active_session_id.is_none() || st.active_session_id == Some(session_id) {
+                st.activate_session(session_id);
+                st.engine.set_surrounding_text(&text_before_caret);
             }
             DaemonResponse::Pong
         }
         ClientRequest::RegisterCallbackHwnd { session_id, hwnd } => {
-            if let Ok(mut st) = shared.lock() {
-                if hwnd == 0 {
-                    st.callback_hwnd_by_session.remove(&session_id);
-                } else {
-                    st.callback_hwnd_by_session.insert(session_id, hwnd);
-                }
+            let mut st = lock_or_recover(shared);
+            if hwnd == 0 {
+                st.callback_hwnd_by_session.remove(&session_id);
+            } else {
+                st.callback_hwnd_by_session.insert(session_id, hwnd);
             }
             DaemonResponse::Pong
         }
         ClientRequest::SelectCandidate { session_id, index } => {
-            let (outcome, caret) = {
-                let mut st = shared.lock().unwrap();
+            let (outcome, caret, smart_punct) = {
+                let mut st = lock_or_recover(shared);
                 st.activate_session(session_id);
                 st.maybe_hot_reload(popup_model);
                 let outcome = st.engine.handle_key(KeyInput::SelectCandidate(index as usize));
@@ -464,53 +671,68 @@ fn process_request(
                     .caret_by_session
                     .get(&session_id)
                     .copied()
-                    .unwrap_or((160, 160));
-                (outcome, caret)
+                    .unwrap_or((160, 160, 1, 20));
+                (outcome, caret, st.engine.config.smart_punctuation)
             };
-            apply_outcome_to_popup_and_respond(outcome, caret, popup_model, notify_ui)
+            apply_outcome_to_popup_and_respond(outcome, caret, smart_punct, popup_model, notify_ui)
         }
         ClientRequest::FocusChanged {
             session_id,
             process_name,
             is_password_field,
         } => {
-            if let Ok(mut st) = shared.lock() {
+            let (smart_punct, shift_toggle, default_en_in_code) = {
+                let mut st = lock_or_recover(shared);
                 st.activate_session(session_id);
+                st.maybe_hot_reload(popup_model);
                 st.engine.set_process_name(&process_name, is_password_field);
                 st.engine.reset_context();
-            }
-            if let Ok(mut pm) = popup_model.lock() {
+                (
+                    st.engine.config.smart_punctuation,
+                    st.shift_toggle,
+                    st.default_en_in_code,
+                )
+            };
+            {
+                let mut pm = lock_or_recover(popup_model);
                 pm.visible = false;
                 pm.preedit.clear();
                 pm.candidates.clear();
             }
             notify_ui();
-            DaemonResponse::Pong
+            DaemonResponse::Config {
+                smart_punctuation: smart_punct,
+                shift_toggle,
+                default_en_in_code,
+            }
         }
         ClientRequest::CaretRect {
             session_id,
             x,
             y,
-            width: _,
-            height: _,
+            width,
+            height,
         } => {
-            let is_active = if let Ok(mut st) = shared.lock() {
-                st.caret_by_session.insert(session_id, (x, y));
+            let is_active = {
+                let mut st = lock_or_recover(shared);
+                st.caret_by_session
+                    .insert(session_id, (x, y, width.max(1), height.clamp(12, 120)));
                 st.active_session_id.is_none() || st.active_session_id == Some(session_id)
-            } else {
-                false
             };
             if is_active {
-                if let Ok(mut pm) = popup_model.lock() {
+                {
+                    let mut pm = lock_or_recover(popup_model);
                     pm.caret_x = x;
                     pm.caret_y = y;
+                    pm.caret_h = height.clamp(12, 120);
                 }
                 notify_ui();
             }
             DaemonResponse::Pong
         }
         ClientRequest::ResetSession { session_id } => {
-            let is_active = if let Ok(mut st) = shared.lock() {
+            let is_active = {
+                let mut st = lock_or_recover(shared);
                 if st.active_session_id == Some(session_id) {
                     st.engine.reset_context();
                     true
@@ -518,13 +740,14 @@ fn process_request(
                     // Stale ResetSession from a backgrounded window: clear ONLY that session
                     // without disrupting the newly focused window's active composition/popup!
                     st.sessions.remove(&session_id);
+                    st.caret_by_session.remove(&session_id);
+                    st.callback_hwnd_by_session.remove(&session_id);
                     false
                 }
-            } else {
-                false
             };
             if is_active {
-                if let Ok(mut pm) = popup_model.lock() {
+                {
+                    let mut pm = lock_or_recover(popup_model);
                     pm.visible = false;
                     pm.preedit.clear();
                     pm.candidates.clear();
@@ -539,18 +762,21 @@ fn process_request(
             ch,
             modifiers,
         } => {
-            let (outcome, caret) = {
-                let mut st = shared.lock().unwrap();
+            let (outcome, caret, smart_punct) = {
+                let mut st = lock_or_recover(shared);
                 st.activate_session(session_id);
                 st.maybe_hot_reload(popup_model);
                 let is_composing = st.engine.is_composing();
+                let sp = st.engine.config.smart_punctuation;
                 let Some(key_input) = map_win_key(vk_code, ch, modifiers, is_composing) else {
                     return DaemonResponse::Action {
                         consumed: false,
                         commit_text: None,
                         preedit: String::new(),
+                        preedit_cursor_chars: 0,
                         ghost_preview: None,
                         prediction_mode: false,
+                        smart_punctuation: sp,
                         candidates: Vec::new(),
                     };
                 };
@@ -558,11 +784,15 @@ fn process_request(
                 if outcome.commit.is_some() {
                     st.maybe_persist_memory();
                 }
-                let caret = st.caret_by_session.get(&session_id).copied().unwrap_or((160, 160));
-                (outcome, caret)
+                let caret = st
+                    .caret_by_session
+                    .get(&session_id)
+                    .copied()
+                    .unwrap_or((160, 160, 1, 20));
+                (outcome, caret, st.engine.config.smart_punctuation)
             };
 
-            apply_outcome_to_popup_and_respond(outcome, caret, popup_model, notify_ui)
+            apply_outcome_to_popup_and_respond(outcome, caret, smart_punct, popup_model, notify_ui)
         }
     }
 }
@@ -586,16 +816,19 @@ fn outcome_to_candidate_views(outcome: &EngineOutcome) -> Vec<CandidateView> {
 
 fn apply_outcome_to_popup_and_respond(
     outcome: EngineOutcome,
-    caret: (i32, i32),
+    caret: (i32, i32, i32, i32),
+    smart_punctuation: bool,
     popup_model: &Arc<Mutex<PopupModel>>,
     notify_ui: &Arc<dyn Fn() + Send + Sync>,
 ) -> DaemonResponse {
     let candidates = outcome_to_candidate_views(&outcome);
     {
-        let mut pm = popup_model.lock().unwrap();
+        let mut pm = lock_or_recover(popup_model);
         pm.caret_x = caret.0;
         pm.caret_y = caret.1;
+        pm.caret_h = caret.3;
         pm.preedit = outcome.preedit.clone();
+        pm.preedit_cursor_chars = outcome.preedit_cursor_chars;
         pm.ghost_preview = outcome.ghost_preview.clone();
         pm.prediction_mode = outcome.prediction_mode;
         pm.page_index = outcome.page_index;
@@ -603,6 +836,11 @@ fn apply_outcome_to_popup_and_respond(
         pm.total_pages = outcome.total_pages;
         pm.candidates = candidates.clone();
         pm.visible = !pm.preedit.is_empty() || !pm.candidates.is_empty();
+        if pm.visible {
+            // Dismiss any transient mode HUD once active typing resumes.
+            pm.hud_label = None;
+            pm.hud_expires_at = None;
+        }
     }
     notify_ui();
 
@@ -610,8 +848,10 @@ fn apply_outcome_to_popup_and_respond(
         consumed: outcome.consumed,
         commit_text: outcome.commit,
         preedit: outcome.preedit,
+        preedit_cursor_chars: outcome.preedit_cursor_chars as u32,
         ghost_preview: outcome.ghost_preview,
         prediction_mode: outcome.prediction_mode,
+        smart_punctuation,
         candidates,
     }
 }
@@ -624,9 +864,7 @@ pub fn flip_active_page(
     next: bool,
 ) -> bool {
     let outcome = {
-        let Ok(mut st) = shared.lock() else {
-            return false;
-        };
+        let mut st = lock_or_recover(shared);
         if !st.engine.is_composing() {
             return false;
         }
@@ -638,8 +876,10 @@ pub fn flip_active_page(
         st.engine.handle_key(key)
     };
     let candidates = outcome_to_candidate_views(&outcome);
-    if let Ok(mut pm) = popup_model.lock() {
+    {
+        let mut pm = lock_or_recover(popup_model);
         pm.preedit = outcome.preedit;
+        pm.preedit_cursor_chars = outcome.preedit_cursor_chars;
         pm.ghost_preview = outcome.ghost_preview;
         pm.prediction_mode = outcome.prediction_mode;
         pm.page_index = outcome.page_index;
@@ -668,6 +908,15 @@ fn map_win_key(vk: u16, ch: Option<char>, modifiers: u8, is_composing: bool) -> 
     if ctrl && vk == 0x2E {
         return Some(KeyInput::BanCandidate(0));
     }
+    // Ctrl+Left / Ctrl+Right -> Move editing cursor inside active preedit buffer!
+    if ctrl && !shift && is_composing {
+        if vk == 0x25 {
+            return Some(KeyInput::CursorLeft);
+        }
+        if vk == 0x27 {
+            return Some(KeyInput::CursorRight);
+        }
+    }
     if ctrl {
         return None;
     }
@@ -678,13 +927,17 @@ fn map_win_key(vk: u16, ch: Option<char>, modifiers: u8, is_composing: bool) -> 
         0x0D => Some(KeyInput::Enter),
         0x08 => Some(KeyInput::Backspace),
         0x1B => Some(KeyInput::Escape),
+        // Home (0x24) / End (0x23) / Delete (0x2E) edit inside active preedit buffer!
+        0x24 if is_composing && !shift => Some(KeyInput::CursorHome),
+        0x23 if is_composing && !shift => Some(KeyInput::CursorEnd),
+        0x2E if is_composing && !shift => Some(KeyInput::Delete),
         // `-` / `PageUp` / `Up` and `=` / `PageDown` / `Down` page through all candidates
         0xBB | 0x22 | 0x28 if is_composing && !shift => Some(KeyInput::PageNext),
         0xBD | 0x21 | 0x26 if is_composing && !shift => Some(KeyInput::PagePrev),
         // `Right` / `Left` move candidate selection across candidates and pages
         0x27 if is_composing && !shift => Some(KeyInput::SelectNext),
         0x25 if is_composing && !shift => Some(KeyInput::SelectPrev),
-        0x31..=0x39 if !shift => Some(KeyInput::Digit((vk - 0x30) as u8)),
+        0x30..=0x39 if !shift => Some(KeyInput::Digit((vk - 0x30) as u8)),
         _ => ch.map(KeyInput::Char),
     }
 }
@@ -741,12 +994,13 @@ mod tests {
         pm.theme = PopupTheme::Light;
         pm.font_size = PopupFontSize::Large;
 
-        let json = serialize_settings_json(&eng, &pm, false, Some("0.7.0"));
+        let json = serialize_settings_json(&eng, &pm, false, Some("0.7.0"), false, true);
 
         let mut eng2 = ImeEngine::empty(EngineConfig::default());
         let mut pm2 = PopupModel::default();
         apply_settings_json(&mut eng2, Some(&mut pm2), &json);
         let (auto_chk, notified) = parse_updater_settings_json(&json);
+        let (shift_tog, def_en) = parse_input_behavior_settings_json(&json);
 
         assert!(!eng2.config.prediction.enabled);
         assert_eq!(eng2.config.prediction.sensitivity, PredictionSensitivity::Aggressive);
@@ -762,6 +1016,16 @@ mod tests {
         assert_eq!(pm2.font_size, PopupFontSize::Large);
         assert!(!auto_chk);
         assert_eq!(notified.as_deref(), Some("0.7.0"));
+        assert!(!shift_tog);
+        assert!(def_en);
+
+        // Pretty-printed hand-edited JSON MUST also parse identically!
+        let pretty = "{\n  \"smart_punct\": false,\n  \"fuzzy_f_h\": true,\n  \"default_en_in_code\": true\n}";
+        let mut eng3 = ImeEngine::empty(EngineConfig::default());
+        apply_settings_json(&mut eng3, None, pretty);
+        assert!(!eng3.config.smart_punctuation);
+        assert!(eng3.config.decoder.fuzzy.f_h);
+        assert_eq!(parse_input_behavior_settings_json(pretty), (true, true));
     }
 
     #[test]
@@ -780,6 +1044,8 @@ mod tests {
             commits_since_save: 0,
             auto_check_updates: true,
             last_notified_version: None,
+            shift_toggle: true,
+            default_en_in_code: false,
         }));
         let popup = Arc::new(Mutex::new(PopupModel::default()));
         let noop_ui: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
@@ -872,6 +1138,8 @@ mod tests {
             commits_since_save: 0,
             auto_check_updates: true,
             last_notified_version: None,
+            shift_toggle: true,
+            default_en_in_code: false,
         }));
         let popup = Arc::new(Mutex::new(PopupModel::default()));
         let noop_ui: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});

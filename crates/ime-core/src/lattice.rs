@@ -9,8 +9,8 @@ use std::collections::HashSet;
 use crate::lm::LanguageModel;
 use crate::memory::{AppContext, PersonalMemory};
 use crate::pinyin::{
-    build_syllable_dag, format_preedit, is_clean_pinyin_sequence, is_valid_syllable,
-    looks_strongly_english_or_code, FuzzyConfig, SyllableKind,
+    alternate_v_syllable, build_syllable_dag, format_preedit, is_clean_pinyin_sequence,
+    is_valid_syllable, looks_strongly_english_or_code, FuzzyConfig, SyllableKind,
 };
 use crate::script::{
     is_mixed_script_hybrid, is_simplified_only, is_traditional_only, matches_script_mode,
@@ -140,8 +140,9 @@ pub fn decode_bilingual_lattice<M: LanguageModel>(
         if beams[pos].is_empty() || edges[pos].is_empty() {
             continue;
         }
-        let current_beams = beams[pos].clone();
-        for state in &current_beams {
+        let (left_beams, right_beams) = beams.split_at_mut(pos + 1);
+        let current_beams = &left_beams[pos];
+        for state in current_beams {
             for edge in &edges[pos] {
                 if memory.is_banned(&edge.text) {
                     continue;
@@ -164,7 +165,7 @@ pub fn decode_bilingual_lattice<M: LanguageModel>(
                 let mut langs = state.langs.clone();
                 langs.push(edge.lang);
 
-                beams[edge.end].push(BeamState {
+                right_beams[edge.end - (pos + 1)].push(BeamState {
                     score: new_score,
                     tokens,
                     token_ends,
@@ -293,11 +294,19 @@ pub fn decode_bilingual_lattice<M: LanguageModel>(
     }
 
     // Add personal dynamic-lexicon exact/abbrev overrides for whole raw string.
-    // Explicitly taught or personally committed mappings take decisive priority over generic splits.
+    // Respect script mode AND Layer-2 demotions, and keep the boost well-calibrated so
+    // explicit teachings win cleanly while a single accidental pick can still be demoted
+    // or beaten by strong neural context!
+    let prev1_ctx = left_context.last().map(|s| s.as_str());
     for (word, boost) in memory.lookup_pinyin_override(&lower) {
-        if !memory.is_banned(&word) {
+        let allowed_script = match cfg.script_mode {
+            ScriptMode::Simplified => !word.chars().any(is_traditional_only),
+            ScriptMode::Traditional | ScriptMode::Both => !is_mixed_script_hybrid(&word),
+        };
+        if !memory.is_banned(&word) && allowed_script {
             let lang = classify_text_lang(&word);
-            let override_score = boost + 8.5;
+            let dem = memory.demotion_penalty(prev1_ctx, &word);
+            let override_score = boost + 2.8 - dem;
             if let Some(existing) = candidates.iter_mut().find(|c| c.text == word) {
                 existing.score = existing.score.max(override_score);
             } else {
@@ -371,23 +380,52 @@ pub fn decode_bilingual_lattice<M: LanguageModel>(
 
     candidates.sort_by(|a, b| b.score.total_cmp(&a.score));
 
+    let allow_lex_for_script = |text: &str| -> bool {
+        match cfg.script_mode {
+            ScriptMode::Simplified => !text.chars().any(is_traditional_only),
+            // In Traditional mode, keep Simplified dictionary entries until post-decode `to_traditional`!
+            ScriptMode::Traditional | ScriptMode::Both => !is_mixed_script_hybrid(text),
+        }
+    };
+
     // Append remaining exact whole-input lexicon matches AFTER Stage-2 reranking — both single-syllable
     // Unihan (`shi` -> all 411 chars) AND multi-syllable homophones (`yishi` -> all 35 words) —
     // anchored strictly below beam-ranked Chinese candidates so rare Unihan chars (`湴`, `璶`)
     // NEVER jump ahead of common LM-scored characters (`办`, `半`, `班`, `版`, `金`, `近`)!
     let mut has_exact_lex_matches = false;
     if !strong_en && clean_py {
-        let exact_key = if lower.contains('\'') {
-            lower.clone()
+        let trimmed_low = lower.trim_matches('\'');
+        let exact_key = if trimmed_low.contains('\'') {
+            trimmed_low.to_string()
         } else {
-            format_preedit(&lower)
+            format_preedit(trimmed_low)
         };
-        let exact_matches = if !zh_lex.lookup_exact(&exact_key).is_empty() {
-            zh_lex.lookup_exact(&exact_key)
-        } else {
-            zh_lex.lookup_exact(&lower)
-        };
-        if !exact_matches.is_empty() {
+        let mut exact_keys: Vec<String> = vec![exact_key];
+        if let Some(alt_v) = alternate_v_syllable(trimmed_low) {
+            exact_keys.push(alt_v.to_string());
+        }
+        // For ambiguous segmentations (`fangan` -> `fang'an` vs `fan'gan`), also collect exact
+        // homophones matching the winning beam's split if different from greedy `format_preedit`!
+        if !trimmed_low.contains('\'') && trimmed_low.len() >= 4 {
+            for split in 1..trimmed_low.len() {
+                let (a, b) = trimmed_low.split_at(split);
+                if is_valid_syllable(a) && is_valid_syllable(b) {
+                    let alt_k = format!("{a}'{b}");
+                    if !exact_keys.contains(&alt_k) {
+                        exact_keys.push(alt_k);
+                    }
+                }
+            }
+        }
+        if !exact_keys.iter().any(|k| k == trimmed_low) {
+            exact_keys.push(trimmed_low.to_string());
+        }
+
+        let mut combined_matches: Vec<&crate::trie::WordEntry> = Vec::new();
+        for k in &exact_keys {
+            combined_matches.extend(zh_lex.lookup_exact(k).iter());
+        }
+        if !combined_matches.is_empty() {
             has_exact_lex_matches = true;
             let min_beam_zh_score = candidates
                 .iter()
@@ -396,9 +434,9 @@ pub fn decode_bilingual_lattice<M: LanguageModel>(
                 .fold(f32::INFINITY, f32::min);
             let mut tail_entries: Vec<DecodedCandidate> = Vec::new();
             let mut first_tail_lp: Option<f32> = None;
-            for entry in exact_matches
-                .iter()
-                .filter(|e| matches_script_mode(&e.text, cfg.script_mode))
+            for entry in combined_matches
+                .into_iter()
+                .filter(|e| allow_lex_for_script(&e.text))
             {
                 if !memory.is_banned(&entry.text) && seen.insert(entry.text.clone()) {
                     let base_lp = *first_tail_lp.get_or_insert(entry.log_prob);
@@ -484,7 +522,7 @@ pub fn decode_bilingual_lattice<M: LanguageModel>(
                         for entry in zh_lex
                             .lookup_exact(seg1)
                             .iter()
-                            .filter(|e| matches_script_mode(&e.text, cfg.script_mode))
+                            .filter(|e| allow_lex_for_script(&e.text))
                             .take(40)
                         {
                             push_word(&entry.text, entry.log_prob);
@@ -494,7 +532,7 @@ pub fn decode_bilingual_lattice<M: LanguageModel>(
                             .lookup_abbrev(seg1)
                             .iter()
                             .chain(zh_lex.lookup_first_char_abbrev(seg1).iter())
-                            .filter(|e| matches_script_mode(&e.text, cfg.script_mode))
+                            .filter(|e| allow_lex_for_script(&e.text))
                             .take(24)
                         {
                             push_word(&entry.text, entry.log_prob);
@@ -768,7 +806,7 @@ pub fn decode_bilingual_lattice<M: LanguageModel>(
         }
     }
 
-    // In Traditional mode, convert Simplified Chinese/Mixed candidates to Traditional & deduplicate.
+    // In Traditional mode, convert Simplified Chinese/Mixed candidates AND tokens to Traditional & deduplicate.
     // (Direct `uXXXX` hex queries bypass conversion so exact codepoints are preserved.)
     let is_hex_query = parse_unicode_hex_query(&lower).is_some();
     if cfg.script_mode == ScriptMode::Traditional && !is_hex_query {
@@ -779,6 +817,11 @@ pub fn decode_bilingual_lattice<M: LanguageModel>(
                 c.text = to_traditional(&c.text);
                 if c.text.chars().any(is_simplified_only) {
                     continue;
+                }
+                for tok in &mut c.tokens {
+                    if classify_text_lang(tok) != TokenLang::English {
+                        *tok = to_traditional(tok);
+                    }
                 }
             }
             if dedup_seen.insert(c.text.clone()) {
@@ -876,24 +919,83 @@ fn add_chinese_word_edges(
                     }
                 }
 
-                // Fuzzy expansion for single syllables
-                if syls.len() == 1 {
-                    for (alt, fcost) in fuzzy.expand(&syls[0]).into_iter().skip(1) {
-                        for entry in zh_lex
-                            .lookup_exact(&alt)
-                            .iter()
-                            .filter(|e| allow_edge(&e.text))
-                            .take(4)
-                        {
-                            push_lattice_edge(
-                                &mut edges[start],
-                                end,
-                                entry.text.clone(),
-                                TokenLang::Chinese,
-                                entry.log_prob + cost + fcost,
-                                false,
-                                false,
-                            );
+                // `lue`/`lve` and `nue`/`nve` alternate spelling lookup
+                if syls.iter().any(|s| alternate_v_syllable(s).is_some()) {
+                    let alt_key = syls
+                        .iter()
+                        .map(|s| alternate_v_syllable(s).unwrap_or(s.as_str()))
+                        .collect::<Vec<_>>()
+                        .join("'");
+                    for entry in zh_lex
+                        .lookup_exact(&alt_key)
+                        .iter()
+                        .filter(|e| allow_edge(&e.text))
+                        .take(exact_take)
+                    {
+                        push_lattice_edge(
+                            &mut edges[start],
+                            end,
+                            entry.text.clone(),
+                            TokenLang::Chinese,
+                            entry.log_prob + cost + multi_syl_bonus(syls.len()),
+                            is_exact_full,
+                            false,
+                        );
+                    }
+                }
+
+                // Fuzzy expansion for 1..=3 syllable words (`zidao`->`知道`, `zongguo`->`中国`, `sanghai`->`上海`!)
+                if fuzzy.any_enabled() && syls.len() <= 3 {
+                    let per_syl: Vec<Vec<(String, f32)>> =
+                        syls.iter().map(|s| fuzzy.expand(s)).collect();
+                    let has_any_alt = per_syl.iter().any(|v| v.len() > 1);
+                    if has_any_alt {
+                        let mut combos: Vec<(String, f32)> = vec![(String::new(), 0.0)];
+                        for (idx, variants) in per_syl.iter().enumerate() {
+                            let mut next_combos = Vec::new();
+                            for (prefix, pcost) in &combos {
+                                for (v, vcost) in variants {
+                                    let combined_cost = pcost + vcost;
+                                    // Cap total fuzzy edits per multi-syllable word for speed & precision
+                                    if combined_cost < -2.6 {
+                                        continue;
+                                    }
+                                    let k = if idx == 0 {
+                                        v.clone()
+                                    } else {
+                                        format!("{prefix}'{v}")
+                                    };
+                                    next_combos.push((k, combined_cost));
+                                    if next_combos.len() >= 12 {
+                                        break;
+                                    }
+                                }
+                                if next_combos.len() >= 12 {
+                                    break;
+                                }
+                            }
+                            combos = next_combos;
+                        }
+                        for (alt_key, fcost) in combos {
+                            if fcost == 0.0 {
+                                continue; // exact key already queried above
+                            }
+                            for entry in zh_lex
+                                .lookup_exact(&alt_key)
+                                .iter()
+                                .filter(|e| allow_edge(&e.text))
+                                .take(4)
+                            {
+                                push_lattice_edge(
+                                    &mut edges[start],
+                                    end,
+                                    entry.text.clone(),
+                                    TokenLang::Chinese,
+                                    entry.log_prob + cost + fcost + multi_syl_bonus(syls.len()),
+                                    false,
+                                    false,
+                                );
+                            }
                         }
                     }
                 }
@@ -1067,20 +1169,25 @@ fn add_english_edges(
         AppContext::Document | AppContext::General => -0.15,
     };
 
+    let lower_bytes = lower.as_bytes();
     for start in 0..n {
         if raw.as_bytes()[start] == b'\'' {
             continue;
         }
         let max_len = (n - start).min(24);
+        // Walk the English trie incrementally from `start` (ZERO heap allocations per span!).
+        let mut trie_node = en_trie.step_lower(0, lower_bytes[start]);
         for len in 2..=max_len {
             let end = start + len;
-            let slice_raw = &raw[start..end];
-            let slice_low = &lower[start..end];
-            if slice_raw.contains('\'') {
+            let b = lower_bytes[end - 1];
+            if b == b'\'' {
                 break;
             }
+            trie_node = trie_node.and_then(|node| en_trie.step_lower(node, b));
+            let slice_raw = &raw[start..end];
+            let slice_low = &lower[start..end];
 
-            if let Some(entry) = en_trie.lookup_exact(slice_low) {
+            if let Some(entry) = trie_node.and_then(|node| en_trie.node_word(node)) {
                 let text = preserve_case_if_needed(slice_raw, &entry.text);
                 // Penalize short 2-3 char English words that collide with common Pinyin (e.g. `can`, `hen`, `man`, `ban`, `fan`, `dan`, `shi`...)
                 // and 2-char lowercase consonant-only fragments inside longer jianpin strings (e.g. `ls` inside `wsndls`),
@@ -1118,12 +1225,14 @@ fn add_english_edges(
                     false,
                 );
             } else if memory.has_english_word(slice_low) {
+                let collides = !strong_en && is_clean_pinyin_sequence(slice_low);
+                let col_pen = if collides { -2.4 } else { 0.0 };
                 push_lattice_edge(
                     &mut edges[start],
                     end,
                     slice_raw.to_string(),
                     TokenLang::English,
-                    -1.2 + app_en_bonus + (len as f32) * 0.4,
+                    -1.2 + app_en_bonus + col_pen + (len as f32) * 0.4,
                     true,
                     false,
                 );

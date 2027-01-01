@@ -1,0 +1,36 @@
+name: Windows CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check workspace & clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run unit tests (release)
+        run: cargo test --release --lib --workspace
+
+      - name: Run core accuracy & latency benchmark gate (seed)
+        run: cargo run --release -p ime-cli -- --bench --strict --min-top1 85
+
+      - name: Verify trainer Python scripts syntax
+        shell: pwsh
+        run: |
+          python -m py_compile trainer/prepare_data_v3.py trainer/distill_generate_qwen.py trainer/train_lm_v3.py trainer/enrich_bigrams.py trainer/expand_lexicon.py trainer/export_imelm.py

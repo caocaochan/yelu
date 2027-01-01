@@ -427,10 +427,22 @@ impl EnglishTrie {
 
     pub fn lookup_exact(&self, query: &str) -> Option<&WordEntry> {
         let mut cur = 0usize;
-        for b in query.to_ascii_lowercase().bytes() {
-            cur = *self.nodes[cur].children.get(&b)?;
+        for b in query.bytes() {
+            cur = *self.nodes[cur].children.get(&b.to_ascii_lowercase())?;
         }
         self.nodes[cur].word.as_ref()
+    }
+
+    /// Zero-allocation single-byte cursor step over the English trie (caller supplies lowercase ASCII byte).
+    #[inline]
+    pub fn step_lower(&self, node: usize, lower_byte: u8) -> Option<usize> {
+        self.nodes[node].children.get(&lower_byte).copied()
+    }
+
+    /// Return the exact word entry at trie `node`, if any.
+    #[inline]
+    pub fn node_word(&self, node: usize) -> Option<&WordEntry> {
+        self.nodes[node].word.as_ref()
     }
 
     /// Return up to `limit` English words starting with `prefix` in O(prefix.len()) time.
@@ -439,8 +451,8 @@ impl EnglishTrie {
             return Vec::new();
         }
         let mut cur = 0usize;
-        for b in prefix.to_ascii_lowercase().bytes() {
-            let Some(&next) = self.nodes[cur].children.get(&b) else {
+        for b in prefix.bytes() {
+            let Some(&next) = self.nodes[cur].children.get(&b.to_ascii_lowercase()) else {
                 return Vec::new();
             };
             cur = next;

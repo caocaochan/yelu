@@ -184,7 +184,9 @@ def iter_large_conversational_corpus(converter, target_docs: int):
             if converter is not None:
                 text = converter.convert(text)
             if is_clean_text(text):
-                yield "<APP_GEN>", text[:1500]
+                # Train both `<APP_DOC>` (Word/Notion/Obsidian/Outlook) and `<APP_GEN>` embeddings!
+                tag = "<APP_DOC>" if (count % 2 == 0) else "<APP_GEN>"
+                yield tag, text[:1500]
                 count += 1
                 if count % 25_000 == 0:
                     print(f"  Zhihu-KOL: {count:,}/{zhihu_limit:,}", flush=True)
@@ -226,7 +228,9 @@ def iter_large_conversational_corpus(converter, target_docs: int):
             if converter is not None:
                 text = converter.convert(text)
             if is_clean_text(text):
-                yield "<APP_GEN>", text[:1500]
+                # Route formal web prose half to `<APP_DOC>` so Document-mode inference is well-trained!
+                tag = "<APP_DOC>" if (count % 2 == 0) else "<APP_GEN>"
+                yield tag, text[:1500]
                 count += 1
                 if count % 25_000 == 0:
                     print(f"  fineweb-2: {count:,}/{fw_limit:,}", flush=True)

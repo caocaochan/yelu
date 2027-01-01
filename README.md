@@ -31,6 +31,8 @@ Download the latest Windows installer (`Yelu-Setup-*.exe`) from [**Releases**](h
 | `Up` / `Down` / `-` / `=` / `PageUp` / `PageDown` | Flip candidate pages |
 | `Tab` | Accept `#1` proactive prediction (chains continuously) |
 | `Shift` (tap) / `Ctrl+Space` | Toggle Chinese IME ↔ English passthrough (`中` ↔ `英`) |
+| `Ctrl+.` | Toggle Smart Chinese Punctuation (`。` ↔ `.`) |
+| `Ctrl+Left` / `Ctrl+Right` / `Home` / `End` / `Delete` | Move cursor & edit inside active preedit buffer |
 | `Ctrl+Shift+P` | Quick-toggle proactive Auto-联想 |
 | `Ctrl+Del` | Permanently ban the highlighted candidate |
 | `Enter` | Commit raw ASCII text literally |

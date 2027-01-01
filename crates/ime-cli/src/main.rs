@@ -26,9 +26,17 @@ fn main() {
 
     let dict_path = flag_value(&args, "--dict").map(PathBuf::from);
     let model_path = flag_value(&args, "--model").map(PathBuf::from);
+    let strict = args.iter().any(|a| a == "--strict");
+    let json_out = args.iter().any(|a| a == "--json");
+    let min_top1 = flag_value(&args, "--min-top1")
+        .and_then(|s| s.parse::<f64>().ok())
+        .unwrap_or(80.0);
 
     if args.iter().any(|a| a == "--bench" || a == "-b") {
-        run_benchmarks(dict_path.as_deref(), model_path.as_deref());
+        let ok = run_benchmarks(dict_path.as_deref(), model_path.as_deref(), json_out, min_top1);
+        if strict && !ok {
+            std::process::exit(1);
+        }
         return;
     }
     run_interactive_playground(dict_path.as_deref(), model_path.as_deref());
@@ -47,14 +55,18 @@ fn load_engine(dict_path: Option<&std::path::Path>, model_path: Option<&std::pat
         let t0 = Instant::now();
         match engine.load_binary_dict(p) {
             Ok(stats) => println!(
-                "Loaded binary dict `{}` in {:.1} ms ({} ZH, {} EN, {} bigrams)",
+                "Loaded binary dict `{}` in {:.1} ms ({} ZH, {} EN, {} bigrams, {} trigrams)",
                 p.display(),
                 t0.elapsed().as_secs_f64() * 1000.0,
                 stats.zh_entries,
                 stats.en_words,
-                stats.bigrams
+                stats.bigrams,
+                stats.trigrams
             ),
-            Err(e) => eprintln!("Failed to load dict `{}`: {e}", p.display()),
+            Err(e) => {
+                eprintln!("FATAL: failed to load --dict `{}`: {e}", p.display());
+                std::process::exit(2);
+            }
         }
     }
     if let Some(p) = model_path {
@@ -65,7 +77,10 @@ fn load_engine(dict_path: Option<&std::path::Path>, model_path: Option<&std::pat
                 p.display(),
                 t0.elapsed().as_secs_f64() * 1000.0
             ),
-            Err(e) => eprintln!("Failed to load neural model `{}`: {e}", p.display()),
+            Err(e) => {
+                eprintln!("FATAL: failed to load --model `{}`: {e}", p.display());
+                std::process::exit(2);
+            }
         }
     }
     engine
@@ -100,47 +115,83 @@ fn build_binary_dictionary(
     );
 }
 
-fn run_benchmarks(dict_path: Option<&std::path::Path>, model_path: Option<&std::path::Path>) {
-    println!("=== Custom ZH+EN IME Core Benchmark Suite ===\n");
+fn run_benchmarks(
+    dict_path: Option<&std::path::Path>,
+    model_path: Option<&std::path::Path>,
+    json_out: bool,
+    min_top1_pct: f64,
+) -> bool {
+    println!("=== 夜录 (Yelu) Core Accuracy & Latency Benchmark Suite ===\n");
 
     let mut engine = load_engine(dict_path, model_path);
+    let has_full_dict = engine.zh_lexicon.entry_count() > 50_000;
     println!(
         "Active lexicon: {} ZH entries | {} EN words | {} bigrams | {} trigrams | Neural LM: {}\n",
         engine.zh_lexicon.entry_count(),
         engine.en_trie.word_count(),
         engine.lm.ngram.bigram_count(),
         engine.lm.ngram.trigram_count(),
-        if engine.lm.has_neural() { "LOADED" } else { "OFF (N-gram only)" },
+        if let Some(ref m) = engine.lm.neural {
+            format!(
+                "LOADED ({:.2}M params, {}L x {}d, seq={})",
+                m.config.estimated_params() as f64 / 1e6,
+                m.config.n_layers,
+                m.config.d_model,
+                m.config.max_seq_len
+            )
+        } else {
+            "OFF (N-gram only)".to_string()
+        },
     );
 
-    // 1. Conversion Accuracy (Simplified ZH, Abbrev, Pure EN, Mixed ZH+EN)
-    let cases: &[(&str, &str, AppContext, &str)] = &[
-        ("ZH-Full", "jintiantianqizhenhao", AppContext::Chat, "今天天气真好"),
-        ("ZH-Full", "womenmingtianqugongsi", AppContext::Chat, "我们明天去公司"),
-        ("ZH-Full", "nihaoshijie", AppContext::General, "你好世界"),
-        ("ZH-Full", "zhegewentizenmejiejue", AppContext::Document, "这个问题怎么解决"),
-        ("ZH-Full", "keyibangwokankan", AppContext::Chat, "可以帮我看看"),
-        ("ZH-Full", "xiewanzhegegongneng", AppContext::Code, "写完这个功能"),
-        ("ZH-Abbrev", "sm", AppContext::Chat, "什么"),
-        ("ZH-Abbrev", "wm", AppContext::Chat, "我们"),
-        ("ZH-Abbrev", "nh", AppContext::Chat, "你好"),
-        ("EN-Auto", "benchmark", AppContext::Code, "benchmark"),
-        ("EN-Auto", "commit", AppContext::Code, "commit"),
-        ("EN-Auto", "installer", AppContext::Code, "installer"),
-        ("EN-Auto", "latency", AppContext::Code, "latency"),
-        ("EN-Auto", "CamelCase", AppContext::Code, "CamelCase"),
-        ("Mixed", "zhegebugzenmefix", AppContext::Code, "这个 bug 怎么 fix"),
-        ("Mixed", "wogangpushleyigecommit", AppContext::Code, "我刚 push 了一个 commit"),
-        ("Mixed", "keyibangworeview", AppContext::Code, "可以帮我 review"),
-        ("Mixed", "xiewanpr", AppContext::Code, "写完 PR"),
+    // 1. Conversion Accuracy (Full ZH, Jianpin/Chengyu, Context-Aware, Typos, EN, Mixed, Ext-G)
+    let mut cases: Vec<(&str, &str, AppContext, &[&str], &str)> = vec![
+        ("ZH-Full", "jintiantianqizhenhao", AppContext::Chat, &[], "今天天气真好"),
+        ("ZH-Full", "womenmingtianqugongsi", AppContext::Chat, &[], "我们明天去公司"),
+        ("ZH-Full", "nihaoshijie", AppContext::General, &[], "你好世界"),
+        ("ZH-Full", "zhegewentizenmejiejue", AppContext::Document, &[], "这个问题怎么解决"),
+        ("ZH-Full", "keyibangwokankan", AppContext::Chat, &[], "可以帮我看看"),
+        ("ZH-Full", "xiewanzhegegongneng", AppContext::Code, &[], "写完这个功能"),
+        ("ZH-Abbrev", "sm", AppContext::Chat, &[], "什么"),
+        ("ZH-Abbrev", "wm", AppContext::Chat, &[], "我们"),
+        ("ZH-Abbrev", "nh", AppContext::Chat, &[], "你好"),
+        ("ZH-Typo", "womne", AppContext::Chat, &[], "我们"),
+        ("ZH-Typo", "shenem", AppContext::Chat, &[], "什么"),
+        ("ZH-Typo", "wimen", AppContext::Chat, &[], "我们"),
+        ("EN-Auto", "benchmark", AppContext::Code, &[], "benchmark"),
+        ("EN-Auto", "commit", AppContext::Code, &[], "commit"),
+        ("EN-Auto", "installer", AppContext::Code, &[], "installer"),
+        ("EN-Auto", "latency", AppContext::Code, &[], "latency"),
+        ("EN-Auto", "CamelCase", AppContext::Code, &[], "CamelCase"),
+        ("Mixed", "zhegebugzenmefix", AppContext::Code, &[], "这个 bug 怎么 fix"),
+        ("Mixed", "wogangpushleyigecommit", AppContext::Code, &[], "我刚 push 了一个 commit"),
+        ("Mixed", "keyibangworeview", AppContext::Code, &[], "可以帮我 review"),
+        ("Mixed", "xiewanpr", AppContext::Code, &[], "写完 PR"),
+        ("Ext-G", "biangbiangmian", AppContext::Chat, &[], "𰻞𰻞面"),
+        ("Ext-G", "u30ede", AppContext::General, &[], "𰻞"),
     ];
+    if has_full_dict {
+        let extra: &[(&str, &str, AppContext, &[&str], &str)] = &[
+            ("ZH-Full", "wobuzhidaowozainali", AppContext::Chat, &[], "我不知道我在哪里"),
+            ("ZH-Full", "xianzaishishenmeshihou", AppContext::Chat, &[], "现在是什么时候"),
+            ("ZH-Full", "zhongguorenminyinhang", AppContext::Document, &[], "中国人民银行"),
+            ("ZH-Full", "rengongzhinengjishu", AppContext::Document, &[], "人工智能技术"),
+            ("ZH-Abbrev", "wsndls", AppContext::Chat, &[], "我是你的老师"),
+            ("ZH-Abbrev", "wbzdwznl", AppContext::Chat, &[], "我不知道我在哪里"),
+            ("ZH-Abbrev", "hsbd", AppContext::Chat, &[], "胡说八道"),
+            ("ZH-Ctx", "gongsi", AppContext::Chat, &["我们", "明天", "去"], "公司"),
+            ("ZH-Ctx", "jiejue", AppContext::Document, &["这个", "问题", "怎么"], "解决"),
+        ];
+        cases.extend_from_slice(extra);
+    }
 
     let mut top1_hits = 0usize;
     let mut top5_hits = 0usize;
 
-    for &(cat, input, app, expected) in cases {
+    for &(cat, input, app, ctx, expected) in &cases {
         engine.set_app_context(app, false);
-        let cands = engine.decode_stateless(input, &[]);
+        let ctx_vec: Vec<String> = ctx.iter().map(|s| (*s).to_string()).collect();
+        let cands = engine.decode_stateless(input, &ctx_vec);
         let got_top1 = cands.first().map(|c| c.text.as_str()).unwrap_or("<none>");
         let is_top1 = got_top1 == expected;
         let is_top5 = cands.iter().take(5).any(|c| c.text == expected);
@@ -160,12 +211,12 @@ fn run_benchmarks(dict_path: Option<&std::path::Path>, model_path: Option<&std::
         println!("  [{cat:9}] {input:24} -> {got_top1:24} (expected: {expected})  [{status}]");
     }
 
+    let top1_pct = (top1_hits as f64 / cases.len() as f64) * 100.0;
+    let top5_pct = (top5_hits as f64 / cases.len() as f64) * 100.0;
     println!(
-        "\nConversion Summary: Top-1 = {top1_hits}/{} ({:.1}%), Top-5 = {top5_hits}/{} ({:.1}%)",
+        "\nConversion Summary: Top-1 = {top1_hits}/{} ({top1_pct:.1}%), Top-5 = {top5_hits}/{} ({top5_pct:.1}%)",
         cases.len(),
-        (top1_hits as f64 / cases.len() as f64) * 100.0,
         cases.len(),
-        (top5_hits as f64 / cases.len() as f64) * 100.0,
     );
 
     // 2. Proactive Post-Commit Auto-Prediction Check (Strictly Chinese-Only!)
@@ -333,24 +384,73 @@ fn run_benchmarks(dict_path: Option<&std::path::Path>, model_path: Option<&std::
         pred_us[495] / 1000.0
     );
 
-    // Real 8M-parameter INT8 Transformer CPU benchmark (exact Phase 2 model dimensions!)
-    let cfg = ModelConfig::target_8m();
-    let vocab: Vec<String> = (0..cfg.vocab_size)
-        .map(|i| {
-            if i == 0 {
-                "<BOS>".to_string()
-            } else if i < 12000 {
-                // Simulated Chinese tokens (73% of compact vocab)
-                format!("词{i}")
-            } else {
-                // Simulated English context tokens (skipped during Chinese-only prediction)
-                format!("en{i}")
-            }
-        })
-        .collect();
-    let neural = Int8NeuralLm::synthetic_for_bench(cfg, vocab);
-    let mut cache = KvCache::new(&cfg);
-    let _ = neural.forward_step(0, &mut cache);
+    // Incremental keystroke-by-keystroke typing latency WITH realistic non-empty left context
+    // (measures real prefix-cached KV neural reranking!).
+    let realistic_ctx = vec![
+        "今天".to_string(),
+        "天气".to_string(),
+        "真好".to_string(),
+        "，".to_string(),
+        "我们".to_string(),
+        "准备".to_string(),
+    ];
+    let mut inc_us = Vec::with_capacity(200);
+    for _ in 0..10 {
+        let mut buf = String::new();
+        for ch in "mingtianqugongsikaihui".chars() {
+            buf.push(ch);
+            let t0 = Instant::now();
+            let _ = engine.decode_stateless(&buf, &realistic_ctx);
+            inc_us.push(t0.elapsed().as_micros() as f64);
+        }
+    }
+    inc_us.sort_by(|a, b| a.total_cmp(b));
+    let inc_p50_ms = inc_us[inc_us.len() / 2] / 1000.0;
+    let inc_p95_ms = inc_us[(inc_us.len() * 95) / 100] / 1000.0;
+    println!(
+        "  Incremental Keystroke w/ 6-tok Ctx: P50 = {inc_p50_ms:.3} ms | P95 = {inc_p95_ms:.3} ms"
+    );
+
+    // Benchmark the ACTUAL loaded `.imelm` neural model if provided; only synthesize 8M fallback
+    // when no `--model` was passed so reported latencies reflect the real shipped model!
+    let synthetic_fallback;
+    let (neural_ref, label): (&Int8NeuralLm, String) = if let Some(ref loaded) = engine.lm.neural {
+        (
+            loaded,
+            format!(
+                "Loaded INT8 Transformer ({:.2}M params, {}L x {}d, seq={})",
+                loaded.config.estimated_params() as f64 / 1e6,
+                loaded.config.n_layers,
+                loaded.config.d_model,
+                loaded.config.max_seq_len,
+            ),
+        )
+    } else {
+        let cfg = ModelConfig::target_8m();
+        let vocab: Vec<String> = (0..cfg.vocab_size)
+            .map(|i| {
+                if i == 0 {
+                    "<BOS>".to_string()
+                } else if i < 12000 {
+                    format!("词{i}")
+                } else {
+                    format!("en{i}")
+                }
+            })
+            .collect();
+        synthetic_fallback = Int8NeuralLm::synthetic_for_bench(cfg, vocab);
+        (
+            &synthetic_fallback,
+            format!(
+                "Synthetic 8M INT8 Transformer ({:.2}M params, {}L x {}d — pass --model for real)",
+                cfg.estimated_params() as f64 / 1e6,
+                cfg.n_layers,
+                cfg.d_model,
+            ),
+        )
+    };
+    let mut cache = KvCache::new(&neural_ref.config);
+    let _ = neural_ref.forward_step(0, &mut cache);
 
     let mut step_us = Vec::with_capacity(60);
     let mut rerank_us = Vec::with_capacity(60);
@@ -358,31 +458,27 @@ fn run_benchmarks(dict_path: Option<&std::path::Path>, model_path: Option<&std::
     let cand_ids: Vec<usize> = (10..34).collect();
 
     for step in 0..60 {
-        if cache.pos >= 48 {
+        if cache.pos >= neural_ref.config.max_seq_len.saturating_sub(16).max(16) {
             cache.clear();
         }
         let t0 = Instant::now();
-        let h = neural.forward_step((step % 500) + 1, &mut cache);
+        let h = neural_ref.forward_step((step % 500) + 1, &mut cache);
         step_us.push(t0.elapsed().as_micros() as f64);
 
         let t1 = Instant::now();
-        let _ = neural.score_candidate_ids(&h, &cand_ids);
+        let _ = neural_ref.score_candidate_ids(&h, &cand_ids);
         rerank_us.push(t1.elapsed().as_micros() as f64);
 
         if step < 20 {
             let t2 = Instant::now();
-            let _ = neural.predict_top_k_chinese(&h, 5);
+            let _ = neural_ref.predict_top_k_chinese(&h, 5);
             zh_pred_us.push(t2.elapsed().as_micros() as f64);
         }
     }
     step_us.sort_by(|a, b| a.total_cmp(b));
     rerank_us.sort_by(|a, b| a.total_cmp(b));
     zh_pred_us.sort_by(|a, b| a.total_cmp(b));
-    println!(
-        "\n  8M INT8 Transformer ({:.2}M params, ~{:.1} MB INT8, pure Rust CPU):",
-        cfg.estimated_params() as f64 / 1e6,
-        cfg.estimated_params() as f64 / (1024.0 * 1024.0)
-    );
+    println!("\n  {label}:");
     println!(
         "    1-Token KV-Cache Step           : P50 = {:.3} ms | P95 = {:.3} ms",
         step_us[30] / 1000.0,
@@ -398,6 +494,20 @@ fn run_benchmarks(dict_path: Option<&std::path::Path>, model_path: Option<&std::
         zh_pred_us[10] / 1000.0,
         zh_pred_us[18] / 1000.0
     );
+
+    if json_out {
+        println!(
+            "\n{{\"top1_hits\":{top1_hits},\"top5_hits\":{top5_hits},\"total_cases\":{},\"top1_pct\":{top1_pct:.2},\"top5_pct\":{top5_pct:.2},\"decode_p50_ms\":{:.3},\"decode_p95_ms\":{:.3},\"inc_keystroke_p50_ms\":{inc_p50_ms:.3},\"inc_keystroke_p95_ms\":{inc_p95_ms:.3},\"pred_p50_ms\":{:.3},\"nn_step_p50_ms\":{:.3},\"nn_zh_pred_p50_ms\":{:.3}}}",
+            cases.len(),
+            decode_us[250] / 1000.0,
+            decode_us[475] / 1000.0,
+            pred_us[250] / 1000.0,
+            step_us[30] / 1000.0,
+            zh_pred_us[10] / 1000.0,
+        );
+    }
+
+    top1_pct >= min_top1_pct
 }
 
 fn run_interactive_playground(
@@ -410,6 +520,7 @@ fn run_interactive_playground(
         consumed: false,
         commit: None,
         preedit: String::new(),
+        preedit_cursor_chars: 0,
         ghost_preview: None,
         prediction_mode: false,
         page_index: 0,

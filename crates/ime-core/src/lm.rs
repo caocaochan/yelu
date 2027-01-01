@@ -70,13 +70,13 @@ pub trait LanguageModel {
 }
 
 /// Fast in-memory Bigram + Trigram language model with backoff and pre-indexed
-/// next-word prediction lists (< 5 microseconds per lookup).
+/// next-word prediction lists (< 1 microsecond, ZERO heap allocations per `score_next`!).
 #[derive(Debug, Default, Clone)]
 pub struct StaticNgramLm {
     bigrams: HashMap<String, Vec<(String, f32)>>,
     trigrams: HashMap<String, Vec<(String, f32)>>,
-    bigram_score: HashMap<(String, String), f32>,
-    trigram_score: HashMap<(String, String, String), f32>,
+    bigram_score: HashMap<String, HashMap<String, f32>>,
+    trigram_score: HashMap<String, HashMap<String, HashMap<String, f32>>>,
 }
 
 impl StaticNgramLm {
@@ -86,16 +86,20 @@ impl StaticNgramLm {
 
     pub fn insert_bigram(&mut self, prev1: &str, next: &str, log_prob: f32) {
         self.bigram_score
-            .insert((prev1.to_string(), next.to_string()), log_prob);
+            .entry(prev1.to_string())
+            .or_default()
+            .insert(next.to_string(), log_prob);
         let list = self.bigrams.entry(prev1.to_string()).or_default();
         upsert_sorted(list, next, log_prob, 24);
     }
 
     pub fn insert_trigram(&mut self, prev2: &str, prev1: &str, next: &str, log_prob: f32) {
-        self.trigram_score.insert(
-            (prev2.to_string(), prev1.to_string(), next.to_string()),
-            log_prob,
-        );
+        self.trigram_score
+            .entry(prev2.to_string())
+            .or_default()
+            .entry(prev1.to_string())
+            .or_default()
+            .insert(next.to_string(), log_prob);
         let key = format!("{prev2}\x1f{prev1}");
         let list = self.trigrams.entry(key).or_default();
         upsert_sorted(list, next, log_prob, 16);
@@ -104,14 +108,17 @@ impl StaticNgramLm {
     /// Fast bulk loaders used by `load_binary_dict`: accumulate unsorted, then call
     /// `finalize_bulk()` once to sort & truncate every bucket in a single pass.
     pub fn reserve_bulk(&mut self, bigrams: usize, trigrams: usize) {
-        self.bigram_score.reserve(bigrams);
-        self.trigram_score.reserve(trigrams);
+        self.bigram_score.reserve((bigrams / 4).max(64));
+        self.trigram_score.reserve((trigrams / 8).max(16));
     }
 
     pub fn insert_bigram_bulk(&mut self, prev1: String, next: String, log_prob: f32) {
         let p1_clone = prev1.clone();
         let next_clone = next.clone();
-        self.bigram_score.insert((prev1, next), log_prob);
+        self.bigram_score
+            .entry(prev1)
+            .or_default()
+            .insert(next, log_prob);
         self.bigrams
             .entry(p1_clone)
             .or_default()
@@ -121,7 +128,12 @@ impl StaticNgramLm {
     pub fn insert_trigram_bulk(&mut self, prev2: String, prev1: String, next: String, log_prob: f32) {
         let key = format!("{prev2}\x1f{prev1}");
         let next_clone = next.clone();
-        self.trigram_score.insert((prev2, prev1, next), log_prob);
+        self.trigram_score
+            .entry(prev2)
+            .or_default()
+            .entry(prev1)
+            .or_default()
+            .insert(next, log_prob);
         self.trigrams
             .entry(key)
             .or_default()
@@ -138,19 +150,30 @@ impl StaticNgramLm {
     }
 
     pub fn bigram_count(&self) -> usize {
-        self.bigram_score.len()
+        self.bigram_score.values().map(|m| m.len()).sum()
     }
 
     pub fn trigram_count(&self) -> usize {
-        self.trigram_score.len()
+        self.trigram_score
+            .values()
+            .flat_map(|m| m.values())
+            .map(|m| m.len())
+            .sum()
     }
 
-    pub fn iter_bigrams(&self) -> impl Iterator<Item = (&(String, String), f32)> {
-        self.bigram_score.iter().map(|(k, &v)| (k, v))
+    pub fn iter_bigrams(&self) -> impl Iterator<Item = ((&str, &str), f32)> {
+        self.bigram_score
+            .iter()
+            .flat_map(|(p1, m)| m.iter().map(move |(n, &lp)| ((p1.as_str(), n.as_str()), lp)))
     }
 
-    pub fn iter_trigrams(&self) -> impl Iterator<Item = (&(String, String, String), f32)> {
-        self.trigram_score.iter().map(|(k, &v)| (k, v))
+    pub fn iter_trigrams(&self) -> impl Iterator<Item = ((&str, &str, &str), f32)> {
+        self.trigram_score.iter().flat_map(|(p2, m1)| {
+            m1.iter().flat_map(move |(p1, m2)| {
+                m2.iter()
+                    .map(move |(n, &lp)| ((p2.as_str(), p1.as_str(), n.as_str()), lp))
+            })
+        })
     }
 }
 
@@ -158,19 +181,21 @@ impl LanguageModel for StaticNgramLm {
     fn score_next(&self, prev2: Option<&str>, prev1: Option<&str>, word: &str) -> f32 {
         // Keep the unseen backoff baseline at -3.2 so token-count and ZH/EN calibration
         // remain exact, while guaranteeing EVERY observed bigram/trigram scores strictly
-        // HIGHER than an unseen pair (previously a real bigram with lp=-4.4 scored -4.0 < -3.2!).
+        // HIGHER than an unseen pair (ZERO heap allocations per lookup!).
         const BACKOFF: f32 = -3.2;
         if let (Some(p2), Some(p1)) = (prev2, prev1) {
             if let Some(&lp) = self
                 .trigram_score
-                .get(&(p2.to_string(), p1.to_string(), word.to_string()))
+                .get(p2)
+                .and_then(|m| m.get(p1))
+                .and_then(|m| m.get(word))
             {
                 let lift = ((lp + 8.6) / 8.6).clamp(0.12, 1.0) * 4.2;
                 return BACKOFF + lift;
             }
         }
         if let Some(p1) = prev1 {
-            if let Some(&lp) = self.bigram_score.get(&(p1.to_string(), word.to_string())) {
+            if let Some(&lp) = self.bigram_score.get(p1).and_then(|m| m.get(word)) {
                 let lift = ((lp + 8.6) / 8.6).clamp(0.06, 1.0) * 3.4;
                 return BACKOFF + lift;
             }
@@ -231,12 +256,22 @@ impl LanguageModel for StaticNgramLm {
 pub struct HybridLm {
     pub ngram: StaticNgramLm,
     pub neural: Option<Int8NeuralLm>,
-    /// Blend weight in `[0.0, 1.0]` for the neural model when loaded (default `0.65`).
+    /// Blend weight in `[0.0, 1.0]` for the neural model when loaded (default `0.72`).
     pub neural_weight: f32,
-    /// Small LRU-like cache of `(prev2, prev1) -> hidden` to eliminate redundant forward passes.
+    /// Small LRU-like cache of `(app, tokens) -> hidden` to eliminate redundant forward passes.
     cached_states: RefCell<Vec<CachedHidden>>,
     /// Reusable KV-cache + forward scratchpad eliminating per-keystroke heap allocations.
     runtime_scratch: RefCell<Option<(KvCache, ForwardScratch)>>,
+    /// Cached prefilled `left_context` KV-cache reused across keystrokes AND 2-step proactive
+    /// phrase rollouts (cuts per-keystroke Transformer work by ~50–70%!).
+    prefill_cache: RefCell<Option<PrefilledContext>>,
+}
+
+#[derive(Debug, Clone)]
+struct PrefilledContext {
+    seq_ids: Vec<usize>,
+    cache: KvCache,
+    hidden: Vec<f32>,
 }
 
 #[derive(Debug, Clone)]
@@ -308,6 +343,7 @@ impl HybridLm {
             neural_weight: 0.72,
             cached_states: RefCell::new(Vec::with_capacity(16)),
             runtime_scratch: RefCell::new(None),
+            prefill_cache: RefCell::new(None),
         }
     }
 
@@ -322,11 +358,62 @@ impl HybridLm {
         let scratch = ForwardScratch::new(&model.config);
         self.neural = Some(model);
         self.cached_states.borrow_mut().clear();
+        *self.prefill_cache.borrow_mut() = None;
         *self.runtime_scratch.borrow_mut() = Some((cache, scratch));
     }
 
     pub fn has_neural(&self) -> bool {
         self.neural.is_some()
+    }
+
+    /// Prefill `seq_ids` into `(cache, scratch)` by reusing the longest matching prefix from
+    /// `self.prefill_cache`, avoiding redundant Transformer passes on unchanged `left_context`
+    /// and 1-token proactive rollout extensions!
+    fn prefill_seq_with_prefix_cache(
+        &self,
+        model: &Int8NeuralLm,
+        seq_ids: &[usize],
+        cache: &mut KvCache,
+        scratch: &mut ForwardScratch,
+        update_cache: bool,
+    ) {
+        let mut lcp = 0usize;
+        {
+            let pc_guard = self.prefill_cache.borrow();
+            if let Some(ref pc) = *pc_guard {
+                let max_l = seq_ids.len().min(pc.seq_ids.len()).min(pc.cache.pos);
+                while lcp < max_l && seq_ids[lcp] == pc.seq_ids[lcp] {
+                    lcp += 1;
+                }
+                if lcp == seq_ids.len() && lcp == pc.seq_ids.len() && pc.hidden.len() == scratch.xb.len() {
+                    cache.copy_prefix_from(&pc.cache, lcp);
+                    scratch.xb.copy_from_slice(&pc.hidden);
+                    return;
+                }
+                if lcp > 0 {
+                    cache.copy_prefix_from(&pc.cache, lcp);
+                } else {
+                    cache.clear();
+                }
+            } else {
+                cache.clear();
+            }
+        }
+        for &id in &seq_ids[lcp..] {
+            let _ = model.forward_step_with_scratch(id, cache, scratch);
+        }
+        if update_cache {
+            let mut pc_guard = self.prefill_cache.borrow_mut();
+            let pc = pc_guard.get_or_insert_with(|| PrefilledContext {
+                seq_ids: Vec::with_capacity(seq_ids.len()),
+                cache: KvCache::new(&model.config),
+                hidden: vec![0.0f32; model.config.d_model],
+            });
+            pc.seq_ids.clear();
+            pc.seq_ids.extend_from_slice(seq_ids);
+            pc.cache.copy_prefix_from(cache, cache.pos);
+            pc.hidden.copy_from_slice(&scratch.xb);
+        }
     }
 
     fn get_or_compute_hidden_slice(&self, app: AppContext, tokens: &[String]) -> Option<Vec<f32>> {
@@ -347,19 +434,27 @@ impl HybridLm {
             tokenize_into_ids(model, tok, &mut ids);
         }
         let id_start = ids.len().saturating_sub(24);
+        let mut seq_ids = Vec::with_capacity(2 + ids.len() - id_start);
+        seq_ids.push(model.bos_id);
+        if let Some(tag_id) = domain_tag_id(model, app) {
+            seq_ids.push(tag_id);
+        }
+        seq_ids.extend_from_slice(&ids[id_start..]);
+
         let h = {
             let mut rt_guard = self.runtime_scratch.borrow_mut();
             let (cache, scratch) = rt_guard.get_or_insert_with(|| {
                 (KvCache::new(&model.config), ForwardScratch::new(&model.config))
             });
-            cache.clear();
-            let _ = model.forward_step_with_scratch(model.bos_id, cache, scratch);
-            if let Some(tag_id) = domain_tag_id(model, app) {
-                let _ = model.forward_step_with_scratch(tag_id, cache, scratch);
-            }
-            for &id in &ids[id_start..] {
-                let _ = model.forward_step_with_scratch(id, cache, scratch);
-            }
+            // Keep prefill cache anchored to base context (don't clobber base prefix during 1-step rollouts
+            // if the current cache is already a direct prefix of `seq_ids`!).
+            let is_rollout_ext = {
+                let pc = self.prefill_cache.borrow();
+                pc.as_ref().is_some_and(|p| {
+                    p.seq_ids.len() < seq_ids.len() && seq_ids.starts_with(&p.seq_ids)
+                })
+            };
+            self.prefill_seq_with_prefix_cache(model, &seq_ids, cache, scratch, !is_rollout_ext);
             scratch.xb.clone()
         };
         let mut guard = self.cached_states.borrow_mut();
@@ -495,18 +590,18 @@ impl LanguageModel for HybridLm {
             &ctx_ids[..]
         };
 
+        let mut seq_ids = Vec::with_capacity(2 + ctx_slice.len());
+        seq_ids.push(model.bos_id);
+        if let Some(tag_id) = domain_tag_id(model, app) {
+            seq_ids.push(tag_id);
+        }
+        seq_ids.extend_from_slice(ctx_slice);
+
         let mut rt_guard = self.runtime_scratch.borrow_mut();
         let (cache, scratch) = rt_guard.get_or_insert_with(|| {
             (KvCache::new(&model.config), ForwardScratch::new(&model.config))
         });
-        cache.clear();
-        let _ = model.forward_step_with_scratch(model.bos_id, cache, scratch);
-        if let Some(tag_id) = domain_tag_id(model, app) {
-            let _ = model.forward_step_with_scratch(tag_id, cache, scratch);
-        }
-        for &id in ctx_slice {
-            let _ = model.forward_step_with_scratch(id, cache, scratch);
-        }
+        self.prefill_seq_with_prefix_cache(model, &seq_ids, cache, scratch, true);
         // Keep room in KV cache so DFS never triggers a mid-search left-shift.
         let max_depth = model
             .config

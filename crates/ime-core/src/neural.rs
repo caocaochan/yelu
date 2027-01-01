@@ -118,8 +118,10 @@ impl QuantMatrix {
     /// Automatically dispatches to a 32-wide AVX2 SIMD kernel on x86_64 CPUs (~5-8x faster).
     #[inline]
     pub fn matvec_q8(&self, x_q: &[i8], x_scale: f32, out: &mut [f32]) {
-        debug_assert_eq!(x_q.len(), self.cols);
-        debug_assert_eq!(out.len(), self.rows);
+        assert_eq!(x_q.len(), self.cols);
+        assert_eq!(out.len(), self.rows);
+        assert!(self.data.len() >= self.rows * self.cols);
+        assert!(self.scales.len() >= self.rows);
         #[cfg(target_arch = "x86_64")]
         {
             if is_x86_feature_detected!("avx2") {
@@ -134,6 +136,62 @@ impl QuantMatrix {
             let acc = dot_i8_scalar(row, x_q);
             out[r] = (acc as f32) * (self.scales[r] * x_scale);
         }
+    }
+
+    /// Score a subset of rows (`ids`) in one tight SIMD loop without repeating CPUID/AVX2
+    /// dispatch on every row (used by 12K-vocab Chinese top-K prediction!).
+    pub fn score_selected_rows_q8(&self, ids: &[usize], x_q: &[i8], x_scale: f32, out: &mut Vec<(usize, f32)>) -> f32 {
+        assert_eq!(x_q.len(), self.cols);
+        out.clear();
+        out.reserve(ids.len());
+        #[cfg(target_arch = "x86_64")]
+        {
+            if is_x86_feature_detected!("avx2") {
+                return unsafe { self.score_selected_rows_q8_avx2(ids, x_q, x_scale, out) };
+            }
+        }
+        let cols = self.cols;
+        let mut max_l = f32::NEG_INFINITY;
+        for &id in ids {
+            if id < self.rows {
+                let w = &self.data[id * cols..(id + 1) * cols];
+                let l = (dot_i8_scalar(w, x_q) as f32) * (self.scales[id] * x_scale);
+                if l > max_l {
+                    max_l = l;
+                }
+                out.push((id, l));
+            }
+        }
+        max_l
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn score_selected_rows_q8_avx2(
+        &self,
+        ids: &[usize],
+        x_q: &[i8],
+        x_scale: f32,
+        out: &mut Vec<(usize, f32)>,
+    ) -> f32 {
+        let cols = self.cols;
+        let x_ptr = x_q.as_ptr();
+        let data_ptr = self.data.as_ptr();
+        let mut max_l = f32::NEG_INFINITY;
+        for &id in ids {
+            if id < self.rows {
+                // SAFETY: `id < self.rows`, `self.data.len() >= rows * cols`, `x_q.len() == cols`.
+                let l = unsafe {
+                    let acc = dot_i8_avx2_raw(data_ptr.add(id * cols), x_ptr, cols);
+                    (acc as f32) * (*self.scales.get_unchecked(id) * x_scale)
+                };
+                if l > max_l {
+                    max_l = l;
+                }
+                out.push((id, l));
+            }
+        }
+        max_l
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -172,16 +230,34 @@ impl QuantMatrix {
         w.write_all(bytes)
     }
 
-    fn read_from<R: Read>(r: &mut R) -> io::Result<Self> {
+    fn read_from<R: Read>(r: &mut R, expected_rows: usize, expected_cols: usize) -> io::Result<Self> {
         let rows = read_u32(r)? as usize;
         let cols = read_u32(r)? as usize;
+        if rows != expected_rows || cols != expected_cols {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("matrix shape mismatch: got {rows}x{cols}, expected {expected_rows}x{expected_cols}"),
+            ));
+        }
+        let total = rows
+            .checked_mul(cols)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "matrix size overflow"))?;
         let mut scales = vec![0.0f32; rows];
         for s in &mut scales {
-            *s = read_f32(r)?;
+            let v = read_f32(r)?;
+            *s = if v.is_finite() { v } else { 0.0 };
         }
-        let mut bytes = vec![0u8; rows * cols];
-        r.read_exact(&mut bytes)?;
-        let data: Vec<i8> = bytes.into_iter().map(|b| b as i8).collect();
+        // Read directly into Vec<i8> without allocating an intermediate Vec<u8>, and clamp `-128`
+        // to `-127` so `_mm256_abs_epi8` in AVX2 never overflows signed 8-bit!
+        let mut data = vec![0i8; total];
+        let raw_bytes: &mut [u8] =
+            unsafe { std::slice::from_raw_parts_mut(data.as_mut_ptr() as *mut u8, total) };
+        r.read_exact(raw_bytes)?;
+        for v in &mut data {
+            if *v == i8::MIN {
+                *v = -127;
+            }
+        }
         Ok(Self {
             rows,
             cols,
@@ -348,6 +424,17 @@ impl KvCache {
 
     pub fn clear(&mut self) {
         self.pos = 0;
+    }
+
+    /// Copy only the populated `0..len` prefix slots from `src` (avoids copying the full 128-slot buffer!).
+    pub fn copy_prefix_from(&mut self, src: &KvCache, len: usize) {
+        let count = len.min(src.pos).min(self.max_seq_len);
+        let elems = count * self.kv_dim;
+        for (l, (dst_k, src_k)) in self.keys.iter_mut().zip(src.keys.iter()).enumerate() {
+            dst_k[..elems].copy_from_slice(&src_k[..elems]);
+            self.values[l][..elems].copy_from_slice(&src.values[l][..elems]);
+        }
+        self.pos = count;
     }
 }
 
@@ -541,13 +628,21 @@ impl Int8NeuralLm {
         let kv_group = (n_heads / n_kv_heads).max(1);
         let ffn_dim = self.config.ffn_dim;
 
-        // If KV cache reached max_seq_len, shift left by half the window so typing never overflows.
+        // If KV cache reached max_seq_len, shift left by half the window AND rotate shifted
+        // keys back by `-drop` positions so RoPE relative angles remain mathematically exact!
         if cache.pos >= cache.max_seq_len {
             let keep = cache.max_seq_len / 2;
             let drop = cache.max_seq_len - keep;
+            let inv_cos = &self.rope_cos[drop * half_dim..(drop + 1) * half_dim];
+            let inv_sin_pos = &self.rope_sin[drop * half_dim..(drop + 1) * half_dim];
+            let inv_sin: Vec<f32> = inv_sin_pos.iter().map(|&s| -s).collect();
             for l in 0..self.config.n_layers {
                 cache.keys[l].copy_within(drop * kv_dim..cache.max_seq_len * kv_dim, 0);
                 cache.values[l].copy_within(drop * kv_dim..cache.max_seq_len * kv_dim, 0);
+                for t in 0..keep {
+                    let k_slice = &mut cache.keys[l][t * kv_dim..(t + 1) * kv_dim];
+                    apply_rope(k_slice, n_kv_heads, head_dim, inv_cos, &inv_sin);
+                }
             }
             cache.pos = keep;
         }
@@ -681,14 +776,9 @@ impl Int8NeuralLm {
         }
 
         let mut scored: Vec<(usize, f32)> = Vec::with_capacity(ids.len());
-        let mut max_l = f32::NEG_INFINITY;
-        for &id in ids {
-            let l = self.tok_embeddings.dot_row_q8(id, &h_q, h_scale);
-            if l > max_l {
-                max_l = l;
-            }
-            scored.push((id, l));
-        }
+        let max_l = self
+            .tok_embeddings
+            .score_selected_rows_q8(ids, &h_q, h_scale, &mut scored);
 
         let lse = max_l + scored.iter().map(|&(_, l)| (l - max_l).exp()).sum::<f32>().ln();
 
@@ -780,6 +870,27 @@ impl Int8NeuralLm {
             ffn_dim: read_u32(&mut r)? as usize,
             max_seq_len: read_u32(&mut r)? as usize,
         };
+        if config.vocab_size == 0
+            || config.vocab_size > 262_144
+            || config.d_model == 0
+            || config.d_model > 8192
+            || config.n_layers == 0
+            || config.n_layers > 64
+            || config.n_heads == 0
+            || config.n_kv_heads == 0
+            || config.d_model % config.n_heads != 0
+            || config.n_heads % config.n_kv_heads != 0
+            || (config.d_model / config.n_heads) % 2 != 0
+            || config.ffn_dim == 0
+            || config.max_seq_len == 0
+            || config.max_seq_len > 4096
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid .imelm model dimensions",
+            ));
+        }
+        let kv_dim = config.n_kv_heads * config.head_dim();
 
         let mut vocab = Vec::with_capacity(config.vocab_size);
         for _ in 0..config.vocab_size {
@@ -793,19 +904,19 @@ impl Int8NeuralLm {
             vocab.push(s);
         }
 
-        let tok_embeddings = QuantMatrix::read_from(&mut r)?;
+        let tok_embeddings = QuantMatrix::read_from(&mut r, config.vocab_size, config.d_model)?;
         let mut layers = Vec::with_capacity(config.n_layers);
         for _ in 0..config.n_layers {
             layers.push(TransformerLayer {
                 attn_norm: read_f32_vec(&mut r, config.d_model)?,
-                wq: QuantMatrix::read_from(&mut r)?,
-                wk: QuantMatrix::read_from(&mut r)?,
-                wv: QuantMatrix::read_from(&mut r)?,
-                wo: QuantMatrix::read_from(&mut r)?,
+                wq: QuantMatrix::read_from(&mut r, config.d_model, config.d_model)?,
+                wk: QuantMatrix::read_from(&mut r, kv_dim, config.d_model)?,
+                wv: QuantMatrix::read_from(&mut r, kv_dim, config.d_model)?,
+                wo: QuantMatrix::read_from(&mut r, config.d_model, config.d_model)?,
                 ffn_norm: read_f32_vec(&mut r, config.d_model)?,
-                w_gate: QuantMatrix::read_from(&mut r)?,
-                w_up: QuantMatrix::read_from(&mut r)?,
-                w_down: QuantMatrix::read_from(&mut r)?,
+                w_gate: QuantMatrix::read_from(&mut r, config.ffn_dim, config.d_model)?,
+                w_up: QuantMatrix::read_from(&mut r, config.ffn_dim, config.d_model)?,
+                w_down: QuantMatrix::read_from(&mut r, config.d_model, config.ffn_dim)?,
             });
         }
         let final_norm = read_f32_vec(&mut r, config.d_model)?;

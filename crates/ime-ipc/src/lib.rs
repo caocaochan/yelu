@@ -4,10 +4,44 @@
 
 use std::io::{self, Read, Write};
 
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 pub const DEFAULT_PIPE_NAME: &str = r"\\.\pipe\CustomZhEnImeV1";
 pub const APP_NAME: &str = "Yelu";
 pub const IME_DISPLAY_NAME: &str = "夜录 (Yelu) 中文输入法";
+
+/// Per-Windows-session Named Pipe path so Fast User Switching / multi-session RDP users
+/// are strictly isolated from each other's keystrokes, personal memory, and popups.
+pub fn session_pipe_name(ts_session_id: u32) -> String {
+    format!(r"\\.\pipe\YeluImeV1_S{ts_session_id}")
+}
+
+/// Return the current process's Windows Terminal Services session ID (0 on non-Windows).
+pub fn current_ts_session_id() -> u32 {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentProcessId() -> u32;
+            fn ProcessIdToSessionId(dw_process_id: u32, p_session_id: *mut u32) -> i32;
+        }
+        let mut sid = 0u32;
+        let pid = unsafe { GetCurrentProcessId() };
+        if unsafe { ProcessIdToSessionId(pid, &mut sid) } != 0 {
+            sid
+        } else {
+            0
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
+/// Convenience helper returning the session-scoped Named Pipe path for the current process.
+pub fn current_session_pipe_name() -> String {
+    session_pipe_name(current_ts_session_id())
+}
 
 /// Private window message (`WM_APP + 0x41`) posted by `ime-daemon.exe` to a session's
 /// UIPI-whitelisted `HWND_MESSAGE` callback window in `ime-tsf.dll` when the user clicks
@@ -44,6 +78,10 @@ pub enum MessageKind {
     SurroundingText = 10,
     RegisterCallbackHwnd = 11,
     SelectCandidate = 12,
+    QueryConfig = 13,
+    ToggleSmartPunct = 14,
+    ShowModeHud = 15,
+    Config = 16,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,6 +124,14 @@ pub enum ClientRequest {
         session_id: u64,
         index: u8,
     },
+    QueryConfig,
+    ToggleSmartPunct {
+        session_id: u64,
+    },
+    ShowModeHud {
+        session_id: u64,
+        label: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,12 +145,19 @@ pub struct CandidateView {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DaemonResponse {
     Pong,
+    Config {
+        smart_punctuation: bool,
+        shift_toggle: bool,
+        default_en_in_code: bool,
+    },
     Action {
         consumed: bool,
         commit_text: Option<String>,
         preedit: String,
+        preedit_cursor_chars: u32,
         ghost_preview: Option<String>,
         prediction_mode: bool,
+        smart_punctuation: bool,
         candidates: Vec<CandidateView>,
     },
 }
@@ -196,6 +249,18 @@ impl ClientRequest {
                 payload.push(MessageKind::SelectCandidate as u8);
                 payload.extend_from_slice(&session_id.to_le_bytes());
                 payload.push(*index);
+            }
+            ClientRequest::QueryConfig => {
+                payload.push(MessageKind::QueryConfig as u8);
+            }
+            ClientRequest::ToggleSmartPunct { session_id } => {
+                payload.push(MessageKind::ToggleSmartPunct as u8);
+                payload.extend_from_slice(&session_id.to_le_bytes());
+            }
+            ClientRequest::ShowModeHud { session_id, label } => {
+                payload.push(MessageKind::ShowModeHud as u8);
+                payload.extend_from_slice(&session_id.to_le_bytes());
+                write_str(&mut payload, label)?;
             }
         }
 
@@ -314,6 +379,23 @@ impl ClientRequest {
                     index: idx[0],
                 })
             }
+            13 => Ok(ClientRequest::QueryConfig),
+            14 => {
+                let mut sid = [0u8; 8];
+                cur.read_exact(&mut sid)?;
+                Ok(ClientRequest::ToggleSmartPunct {
+                    session_id: u64::from_le_bytes(sid),
+                })
+            }
+            15 => {
+                let mut sid = [0u8; 8];
+                cur.read_exact(&mut sid)?;
+                let label = read_str(&mut cur)?;
+                Ok(ClientRequest::ShowModeHud {
+                    session_id: u64::from_le_bytes(sid),
+                    label,
+                })
+            }
             other => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("unknown request tag {other}"),
@@ -327,24 +409,39 @@ impl DaemonResponse {
         let mut payload = Vec::with_capacity(128);
         match self {
             DaemonResponse::Pong => payload.push(MessageKind::Pong as u8),
+            DaemonResponse::Config {
+                smart_punctuation,
+                shift_toggle,
+                default_en_in_code,
+            } => {
+                payload.push(MessageKind::Config as u8);
+                let flags = u8::from(*smart_punctuation)
+                    | (u8::from(*shift_toggle) << 1)
+                    | (u8::from(*default_en_in_code) << 2);
+                payload.push(flags);
+            }
             DaemonResponse::Action {
                 consumed,
                 commit_text,
                 preedit,
+                preedit_cursor_chars,
                 ghost_preview,
                 prediction_mode,
+                smart_punctuation,
                 candidates,
             } => {
                 payload.push(MessageKind::UiState as u8);
                 let flags = (u8::from(*consumed))
                     | (u8::from(commit_text.is_some()) << 1)
                     | (u8::from(ghost_preview.is_some()) << 2)
-                    | (u8::from(*prediction_mode) << 3);
+                    | (u8::from(*prediction_mode) << 3)
+                    | (u8::from(*smart_punctuation) << 4);
                 payload.push(flags);
                 if let Some(commit) = commit_text {
                     write_str(&mut payload, commit)?;
                 }
                 write_str(&mut payload, preedit)?;
+                payload.extend_from_slice(&preedit_cursor_chars.to_le_bytes());
                 if let Some(ghost) = ghost_preview {
                     write_str(&mut payload, ghost)?;
                 }
@@ -386,6 +483,16 @@ impl DaemonResponse {
         cur.read_exact(&mut tag)?;
         match tag[0] {
             2 => Ok(DaemonResponse::Pong),
+            16 => {
+                let mut flags = [0u8; 1];
+                cur.read_exact(&mut flags)?;
+                let f = flags[0];
+                Ok(DaemonResponse::Config {
+                    smart_punctuation: (f & 1) != 0,
+                    shift_toggle: (f & 2) != 0,
+                    default_en_in_code: (f & 4) != 0,
+                })
+            }
             6 => {
                 let mut flags = [0u8; 1];
                 cur.read_exact(&mut flags)?;
@@ -394,12 +501,16 @@ impl DaemonResponse {
                 let has_commit = (f & 2) != 0;
                 let has_ghost = (f & 4) != 0;
                 let prediction_mode = (f & 8) != 0;
+                let smart_punctuation = (f & 16) != 0;
                 let commit_text = if has_commit {
                     Some(read_str(&mut cur)?)
                 } else {
                     None
                 };
                 let preedit = read_str(&mut cur)?;
+                let mut cur_buf = [0u8; 4];
+                cur.read_exact(&mut cur_buf)?;
+                let preedit_cursor_chars = u32::from_le_bytes(cur_buf);
                 let ghost_preview = if has_ghost {
                     Some(read_str(&mut cur)?)
                 } else {
@@ -425,8 +536,10 @@ impl DaemonResponse {
                     consumed,
                     commit_text,
                     preedit,
+                    preedit_cursor_chars,
                     ghost_preview,
                     prediction_mode,
+                    smart_punctuation,
                     candidates,
                 })
             }
@@ -484,6 +597,26 @@ mod tests {
             sel,
             ClientRequest::decode(&mut io::Cursor::new(sel.encode().unwrap())).unwrap()
         );
+
+        let qcfg = ClientRequest::QueryConfig;
+        assert_eq!(
+            qcfg,
+            ClientRequest::decode(&mut io::Cursor::new(qcfg.encode().unwrap())).unwrap()
+        );
+        let tsp = ClientRequest::ToggleSmartPunct { session_id: 99 };
+        assert_eq!(
+            tsp,
+            ClientRequest::decode(&mut io::Cursor::new(tsp.encode().unwrap())).unwrap()
+        );
+        let hud = ClientRequest::ShowModeHud {
+            session_id: 99,
+            label: "中".into(),
+        };
+        assert_eq!(
+            hud,
+            ClientRequest::decode(&mut io::Cursor::new(hud.encode().unwrap())).unwrap()
+        );
+        assert_eq!(session_pipe_name(2), r"\\.\pipe\YeluImeV1_S2");
     }
 
     #[test]
@@ -491,9 +624,11 @@ mod tests {
         let resp = DaemonResponse::Action {
             consumed: true,
             commit_text: Some("你好".into()),
-            preedit: String::new(),
+            preedit: "wo'men".into(),
+            preedit_cursor_chars: 3,
             ghost_preview: Some("吗".into()),
             prediction_mode: true,
+            smart_punctuation: true,
             candidates: vec![CandidateView {
                 text: "吗".into(),
                 hint: "联想".into(),
@@ -504,5 +639,15 @@ mod tests {
         let bytes = resp.encode().unwrap();
         let decoded = DaemonResponse::decode(&mut io::Cursor::new(bytes)).unwrap();
         assert_eq!(resp, decoded);
+
+        let cfg = DaemonResponse::Config {
+            smart_punctuation: false,
+            shift_toggle: true,
+            default_en_in_code: true,
+        };
+        assert_eq!(
+            cfg,
+            DaemonResponse::decode(&mut io::Cursor::new(cfg.encode().unwrap())).unwrap()
+        );
     }
 }

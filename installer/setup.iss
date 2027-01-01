@@ -10,7 +10,7 @@
 #define MyAppName "Yelu"
 #define MyAppDisplayName "夜录 (Yelu)"
 #ifndef MyAppVersion
-  #define MyAppVersion "0.7.0"
+  #define MyAppVersion "0.9.0"
 #endif
 #define MyAppPublisher "Yelu"
 
@@ -61,16 +61,16 @@ Source: "..\assets\icon.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\target\i686-pc-windows-msvc\release\ime_tsf.dll"; DestDir: "{app}"; DestName: "ime_tsf_x86.dll"; Flags: ignoreversion restartreplace uninsrestartdelete skipifsourcedoesntexist
 
 #ifndef BuildPatch
-; Compiled 155K-entry bilingual dictionary & 19.3M INT8 neural model
+; Compiled 396K-entry bilingual dictionary & 19.3M INT8 neural model (REQUIRED — never skip silently!)
 Source: "..\data\ime_full.imedict"; DestDir: "{app}\data"; Flags: ignoreversion
-Source: "..\data\models\ime_8m_int8.imelm"; DestDir: "{app}\data\models"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "..\data\models\ime_8m_int8.imelm"; DestDir: "{app}\data\models"; Flags: ignoreversion
 
-; Optional Plangothic Extended Unicode fallback fonts (SIL OFL 1.1)
+; Plangothic Extended Unicode fallback fonts (SIL OFL 1.1) — REQUIRED in full installer!
 ; Always copied privately for the candidate popup, and optionally registered system-wide!
-Source: "..\data\fonts\PlangothicP1-Regular.ttf"; DestDir: "{app}\fonts"; Flags: ignoreversion skipifsourcedoesntexist
-Source: "..\data\fonts\PlangothicP2-Regular.ttf"; DestDir: "{app}\fonts"; Flags: ignoreversion skipifsourcedoesntexist
-Source: "..\data\fonts\PlangothicP1-Regular.ttf"; DestDir: "{autofonts}"; FontInstall: "Plangothic P1"; Tasks: install_plangothic; Flags: onlyifdoesntexist uninsneveruninstall skipifsourcedoesntexist
-Source: "..\data\fonts\PlangothicP2-Regular.ttf"; DestDir: "{autofonts}"; FontInstall: "Plangothic P2"; Tasks: install_plangothic; Flags: onlyifdoesntexist uninsneveruninstall skipifsourcedoesntexist
+Source: "..\data\fonts\PlangothicP1-Regular.ttf"; DestDir: "{app}\fonts"; Flags: ignoreversion
+Source: "..\data\fonts\PlangothicP2-Regular.ttf"; DestDir: "{app}\fonts"; Flags: ignoreversion
+Source: "..\data\fonts\PlangothicP1-Regular.ttf"; DestDir: "{autofonts}"; FontInstall: "Plangothic P1"; Tasks: install_plangothic; Flags: onlyifdoesntexist uninsneveruninstall
+Source: "..\data\fonts\PlangothicP2-Regular.ttf"; DestDir: "{autofonts}"; FontInstall: "Plangothic P2"; Tasks: install_plangothic; Flags: onlyifdoesntexist uninsneveruninstall
 #endif
 
 [Registry]

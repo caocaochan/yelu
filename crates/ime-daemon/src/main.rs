@@ -33,8 +33,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::pipe_server::{
-    apply_settings_json, parse_updater_settings_json, serialize_settings_json, spawn_pipe_server,
-    SharedDaemonState,
+    apply_settings_json, lock_or_recover, parse_input_behavior_settings_json,
+    parse_updater_settings_json, serialize_settings_json, spawn_pipe_server, SharedDaemonState,
 };
 use crate::popup::{load_private_fallback_fonts, CandidatePopup, PopupModel};
 use crate::tray::TrayIcon;
@@ -44,10 +44,10 @@ fn main() {
     let args: Vec<String> = env::args().collect();
     let preview_mode = args.iter().any(|a| a == "--preview");
 
-    // Single-instance guard (skipped only in --preview mode) so duplicate spawns never
-    // create duplicate tray icons or race on the Named Pipe.
+    // Single-instance guard (skipped only in --preview mode) scoped to Protocol v2 so duplicate
+    // spawns never create duplicate instances AND upgraded v2 daemons never collide with legacy v1!
     let _single_instance_mutex = if !preview_mode {
-        let h = unsafe { CreateMutexW(None, false, w!("Local\\YeluImeDaemonMutex")) };
+        let h = unsafe { CreateMutexW(None, false, w!("Local\\YeluImeDaemonMutexV2")) };
         if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
             return;
         }
@@ -86,6 +86,8 @@ fn main() {
     let mut init_popup_model = PopupModel::default();
     let mut auto_check_updates = true;
     let mut last_notified_version: Option<String> = None;
+    let mut shift_toggle = true;
+    let mut default_en_in_code = false;
     let settings_path = data_dir.join("settings.json");
     let last_settings_mtime = std::fs::metadata(&settings_path)
         .ok()
@@ -95,6 +97,9 @@ fn main() {
         let (ac, nv) = parse_updater_settings_json(&json);
         auto_check_updates = ac;
         last_notified_version = nv;
+        let (st, dec) = parse_input_behavior_settings_json(&json);
+        shift_toggle = st;
+        default_en_in_code = dec;
     }
 
     let mem_path = data_dir.join("personal.ime-mem");
@@ -123,6 +128,8 @@ fn main() {
         commits_since_save: 0,
         auto_check_updates,
         last_notified_version: last_notified_version.clone(),
+        shift_toggle,
+        default_en_in_code,
     }));
     let popup = CandidatePopup::create(popup_model.clone(), shared.clone())
         .expect("failed to create Direct2D Acrylic candidate popup");
@@ -144,14 +151,16 @@ fn main() {
         auto_check_updates,
         last_notified_version,
         Arc::new(move |ver: &str| {
-            let mut st = shared_for_upd.lock().unwrap();
+            let mut st = lock_or_recover(&shared_for_upd);
             st.last_notified_version = Some(ver.to_string());
-            let pm = pm_for_upd.lock().unwrap();
+            let pm = lock_or_recover(&pm_for_upd);
             let json = serialize_settings_json(
                 &st.engine,
                 &pm,
                 st.auto_check_updates,
                 st.last_notified_version.as_deref(),
+                st.shift_toggle,
+                st.default_en_in_code,
             );
             drop(pm);
             if let Some(parent) = st.settings_path.parent() {
@@ -239,7 +248,7 @@ fn main() {
 
     if preview_mode {
         // Show a live sample of the Windows 11 Acrylic + Direct2D candidate popup right away!
-        let mut pm = popup_model.lock().unwrap();
+        let mut pm = lock_or_recover(&popup_model);
         pm.visible = true;
         pm.caret_x = 240;
         pm.caret_y = 220;

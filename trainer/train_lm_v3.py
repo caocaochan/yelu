@@ -239,7 +239,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--data-dir", type=Path, default=Path("data/shards_v3"))
     parser.add_argument("--mix-distill-bin", type=Path, default=None, help="Optional sequence-distilled Qwen2.5 token shard to mix into training batches")
-    parser.add_argument("--mix-distill-ratio", type=float, default=0.28, help="Fraction of each batch sampled from --mix-distill-bin")
+    parser.add_argument("--mix-distill-ratio", type=float, default=0.10, help="Fraction of each batch sampled from --mix-distill-bin (kept <= 0.12 to avoid oversampling)")
     parser.add_argument("--out-dir", type=Path, default=Path("checkpoints/ime_20m"))
     parser.add_argument("--init-from", type=Path, default=None, help="Optional Stage-1 checkpoint to warm-start from")
     parser.add_argument("--distill-teacher", type=str, default="", help="Optional HF teacher (e.g. Qwen/Qwen2.5-3B)")
@@ -368,7 +368,20 @@ def main() -> None:
                 if teacher_backbone is not None:
                     with torch.no_grad():
                         q_in = s2t_input[x]
-                        t_hidden = teacher_backbone(input_ids=q_in, use_cache=False).last_hidden_state
+                        # Enforce the EXACT same `<BOS>` document-boundary causal attention mask on the
+                        # Qwen teacher so unrelated preceding documents never bleed into soft targets!
+                        B_t, T_t = x.shape
+                        doc_ids = (x == 0).cumsum(dim=1)
+                        causal = torch.tril(torch.ones((T_t, T_t), dtype=torch.bool, device=device))
+                        same_doc = doc_ids.unsqueeze(2) == doc_ids.unsqueeze(1)
+                        allow = same_doc & causal.unsqueeze(0)
+                        teacher_mask = torch.zeros((B_t, 1, T_t, T_t), dtype=amp_dtype, device=device)
+                        teacher_mask.masked_fill_(~allow.unsqueeze(1), torch.finfo(amp_dtype).min)
+                        t_hidden = teacher_backbone(
+                            input_ids=q_in,
+                            attention_mask=teacher_mask,
+                            use_cache=False,
+                        ).last_hidden_state
                         t_logits = F.linear(t_hidden, sub_head_w)  # [B, T, N_valid]
 
                     # Compute exact KL(softmax(t_logits/T) || softmax(s_logits_valid/T)) on all non-special positions!

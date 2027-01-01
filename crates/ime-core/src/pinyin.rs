@@ -83,93 +83,135 @@ pub fn syllable_first_char(syl: &str) -> Option<char> {
     syl.chars().next()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct FuzzyConfig {
     pub z_zh: bool,
     pub c_ch: bool,
     pub s_sh: bool,
     pub n_l: bool,
+    pub f_h: bool,
+    pub r_l: bool,
     pub an_ang: bool,
     pub en_eng: bool,
     pub in_ing: bool,
 }
 
-impl Default for FuzzyConfig {
-    fn default() -> Self {
-        Self {
-            z_zh: false,
-            c_ch: false,
-            s_sh: false,
-            n_l: false,
-            an_ang: false,
-            en_eng: false,
-            in_ing: false,
-        }
-    }
-}
-
 impl FuzzyConfig {
-    /// Expand a syllable into its canonical form plus any enabled fuzzy equivalents.
-    pub fn expand(&self, syl: &str) -> Vec<(String, f32)> {
-        let mut out = vec![(syl.to_string(), 0.0)];
-        let mut candidates: Vec<String> = Vec::new();
+    pub fn any_enabled(&self) -> bool {
+        self.z_zh
+            || self.c_ch
+            || self.s_sh
+            || self.n_l
+            || self.f_h
+            || self.r_l
+            || self.an_ang
+            || self.en_eng
+            || self.in_ing
+    }
 
+    /// Expand a syllable into its canonical form plus enabled fuzzy equivalents,
+    /// composing initial AND final rules (e.g. `zang` -> `zhang`, `zan`, `zhan`).
+    pub fn expand(&self, syl: &str) -> Vec<(String, f32)> {
+        let mut out = vec![(syl.to_string(), 0.0f32)];
+        if !self.any_enabled() {
+            return out;
+        }
+
+        // 1) Collect initial-transformed variants (0 or 1 initial swap).
+        let mut init_variants: Vec<(String, f32)> = vec![(syl.to_string(), 0.0)];
+        let mut push_init = |s: String| {
+            if !init_variants.iter().any(|(x, _)| x == &s) {
+                init_variants.push((s, -1.2));
+            }
+        };
         if self.z_zh {
             if let Some(rest) = syl.strip_prefix("zh") {
-                candidates.push(format!("z{rest}"));
+                push_init(format!("z{rest}"));
             } else if let Some(rest) = syl.strip_prefix('z') {
-                candidates.push(format!("zh{rest}"));
+                push_init(format!("zh{rest}"));
             }
         }
         if self.c_ch {
             if let Some(rest) = syl.strip_prefix("ch") {
-                candidates.push(format!("c{rest}"));
+                push_init(format!("c{rest}"));
             } else if let Some(rest) = syl.strip_prefix('c') {
-                candidates.push(format!("ch{rest}"));
+                push_init(format!("ch{rest}"));
             }
         }
         if self.s_sh {
             if let Some(rest) = syl.strip_prefix("sh") {
-                candidates.push(format!("s{rest}"));
+                push_init(format!("s{rest}"));
             } else if let Some(rest) = syl.strip_prefix('s') {
-                candidates.push(format!("sh{rest}"));
+                push_init(format!("sh{rest}"));
             }
         }
         if self.n_l {
             if let Some(rest) = syl.strip_prefix('n') {
-                candidates.push(format!("l{rest}"));
+                push_init(format!("l{rest}"));
             } else if let Some(rest) = syl.strip_prefix('l') {
-                candidates.push(format!("n{rest}"));
+                push_init(format!("n{rest}"));
             }
         }
-        if self.an_ang {
-            if let Some(stem) = syl.strip_suffix("ang") {
-                candidates.push(format!("{stem}an"));
-            } else if let Some(stem) = syl.strip_suffix("an") {
-                candidates.push(format!("{stem}ang"));
+        if self.f_h {
+            if let Some(rest) = syl.strip_prefix('f') {
+                push_init(format!("h{rest}"));
+            } else if let Some(rest) = syl.strip_prefix('h') {
+                push_init(format!("f{rest}"));
             }
         }
-        if self.en_eng {
-            if let Some(stem) = syl.strip_suffix("eng") {
-                candidates.push(format!("{stem}en"));
-            } else if let Some(stem) = syl.strip_suffix("en") {
-                candidates.push(format!("{stem}eng"));
-            }
-        }
-        if self.in_ing {
-            if let Some(stem) = syl.strip_suffix("ing") {
-                candidates.push(format!("{stem}in"));
-            } else if let Some(stem) = syl.strip_suffix("in") {
-                candidates.push(format!("{stem}ing"));
+        if self.r_l {
+            if let Some(rest) = syl.strip_prefix('r') {
+                push_init(format!("l{rest}"));
+            } else if let Some(rest) = syl.strip_prefix('l') {
+                push_init(format!("r{rest}"));
             }
         }
 
-        for c in candidates {
-            if is_valid_syllable(&c) && !out.iter().any(|(s, _)| s == &c) {
-                out.push((c, -1.2));
+        // 2) Compose final rules on top of every initial variant.
+        let mut all_variants: Vec<(String, f32)> = Vec::with_capacity(init_variants.len() * 2);
+        for (base, base_cost) in init_variants {
+            all_variants.push((base.clone(), base_cost));
+            let composed_cost = if base_cost < 0.0 { -2.0 } else { -1.2 };
+            if self.an_ang {
+                if let Some(stem) = base.strip_suffix("ang") {
+                    all_variants.push((format!("{stem}an"), composed_cost));
+                } else if let Some(stem) = base.strip_suffix("an") {
+                    all_variants.push((format!("{stem}ang"), composed_cost));
+                }
+            }
+            if self.en_eng {
+                if let Some(stem) = base.strip_suffix("eng") {
+                    all_variants.push((format!("{stem}en"), composed_cost));
+                } else if let Some(stem) = base.strip_suffix("en") {
+                    all_variants.push((format!("{stem}eng"), composed_cost));
+                }
+            }
+            if self.in_ing {
+                if let Some(stem) = base.strip_suffix("ing") {
+                    all_variants.push((format!("{stem}in"), composed_cost));
+                } else if let Some(stem) = base.strip_suffix("in") {
+                    all_variants.push((format!("{stem}ing"), composed_cost));
+                }
+            }
+        }
+
+        for (c, cost) in all_variants {
+            if c != syl && is_valid_syllable(&c) && !out.iter().any(|(s, _)| s == &c) {
+                out.push((c, cost));
             }
         }
         out
+    }
+}
+
+/// Normalize `lüe`/`nüe` spellings (`lve` <-> `lue`, `nve` <-> `nue`) so both forms match.
+pub fn alternate_v_syllable(syl: &str) -> Option<&'static str> {
+    match syl {
+        "lue" => Some("lve"),
+        "lve" => Some("lue"),
+        "nue" => Some("nve"),
+        "nve" => Some("nue"),
+        _ => None,
     }
 }
 
@@ -249,11 +291,11 @@ pub fn build_syllable_dag(input: &str) -> Vec<Vec<SyllableEdge>> {
             if !slice.bytes().all(|b| b.is_ascii_lowercase()) {
                 continue;
             }
-            let end = if i + len < n && bytes[i + len] == b'\'' {
-                i + len + 1
-            } else {
-                i + len
-            };
+            // Consume any trailing apostrophes (`xi'an`, `xi''an`) in one hop.
+            let mut end = i + len;
+            while end < n && bytes[end] == b'\'' {
+                end += 1;
+            }
 
             if is_valid_syllable(slice) {
                 found_exact = true;
@@ -286,43 +328,52 @@ pub fn build_syllable_dag(input: &str) -> Vec<Vec<SyllableEdge>> {
                 });
             } else if len >= 2 {
                 // 1) Adjacent-letter transposition typo correction (`mne`->`men`, `em`->`me`, `tina`->`tian`, `itan`->`tian`)
+                // Guard against hijacking standalone 2-letter zero-initial jianpin (`am`->`按摩`, `el`->`饿了`, `em`->`噩梦`):
+                // only run 2-letter transposition when embedded inside a longer word (`n >= 4 && i > 0`).
                 let mut added_typo = 0usize;
-                let mut buf = slice.as_bytes().to_vec();
-                for k in 0..(len - 1) {
-                    if buf[k] == buf[k + 1] {
-                        continue;
-                    }
-                    buf.swap(k, k + 1);
-                    if let Ok(cand) = std::str::from_utf8(&buf) {
-                        if is_valid_syllable(cand)
-                            && !adj[i].iter().any(|e| e.end == end && e.text == cand)
-                        {
-                            adj[i].push(SyllableEdge {
-                                start: i,
-                                end,
-                                text: cand.to_string(),
-                                kind: SyllableKind::TypoCorrection,
-                                cost: -2.45,
-                            });
-                            added_typo += 1;
-                            if added_typo >= 2 {
-                                break;
+                let mut buf = [0u8; 6];
+                buf[..len].copy_from_slice(slice.as_bytes());
+                let allow_transpose = len >= 3 || (n >= 4 && i > 0);
+                if allow_transpose {
+                    for k in 0..(len - 1) {
+                        if buf[k] == buf[k + 1] {
+                            continue;
+                        }
+                        buf.swap(k, k + 1);
+                        if let Ok(cand) = std::str::from_utf8(&buf[..len]) {
+                            if is_valid_syllable(cand)
+                                && !adj[i].iter().any(|e| e.end == end && e.text == cand)
+                            {
+                                adj[i].push(SyllableEdge {
+                                    start: i,
+                                    end,
+                                    text: cand.to_string(),
+                                    kind: SyllableKind::TypoCorrection,
+                                    cost: -2.45,
+                                });
+                                added_typo += 1;
+                                if added_typo >= 2 {
+                                    break;
+                                }
                             }
                         }
+                        buf.swap(k, k + 1);
                     }
-                    buf.swap(k, k + 1);
                 }
 
                 // 2) Spatial QWERTY 1-key neighbor typo correction (`wimen`->`women`, `nihso`->`nihao`)
-                // Only run on spans containing at least one vowel (never hijack consonant-only jianpin like `ls` -> `le`!)
-                let has_vowel = buf.iter().any(|b| matches!(b, b'a' | b'e' | b'i' | b'o' | b'u' | b'y'));
+                // Only run on spans containing a true vowel (`a/e/i/o/u`, NOT `y`!) so consonant
+                // jianpin like `yj`/`yd`/`ys`/`yw`/`ls` are NEVER hijacked by bogus 1-syllable typos!
+                let has_vowel = buf[..len]
+                    .iter()
+                    .any(|b| matches!(b, b'a' | b'e' | b'i' | b'o' | b'u'));
                 if added_typo == 0 && has_vowel && len >= 2 && len <= 5 {
                     for k in 0..len {
                         let orig = buf[k];
                         let mut per_pos = 0usize;
                         for &nb in qwerty_neighbors(orig) {
                             buf[k] = nb;
-                            if let Ok(cand) = std::str::from_utf8(&buf) {
+                            if let Ok(cand) = std::str::from_utf8(&buf[..len]) {
                                 if is_valid_syllable(cand)
                                     && !adj[i].iter().any(|e| e.end == end && e.text == cand)
                                 {

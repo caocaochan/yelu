@@ -33,9 +33,10 @@ CEDICT_LINE_RE = re.compile(r"^(\S+)\s+(\S+)\s+\[([^\]]+)\]\s+/(.+)/")
 BASE_ZH_COUNT = 155_077
 
 
-def parse_cedict(path: pathlib.Path) -> dict[str, str]:
-    """Return {simplified_word: apostrophe_joined_pinyin} for clean 2-4 char CC-CEDICT entries."""
-    out: dict[str, str] = {}
+def parse_cedict(path: pathlib.Path) -> dict[str, list[str]]:
+    """Return {simplified_word: [apostrophe_joined_pinyin, ...]} preserving ALL valid
+    polyphonic readings (e.g. `长大` -> `zhang'da`, `chang'da`; `行长` -> `hang'zhang`)."""
+    out: dict[str, list[str]] = {}
     if not path.exists():
         return out
     for raw in path.read_text(encoding="utf-8", errors="ignore").splitlines():
@@ -62,7 +63,10 @@ def parse_cedict(path: pathlib.Path) -> dict[str, str]:
             syls.append(t)
         if not valid or len(syls) != len(simp):
             continue
-        out.setdefault(simp, "'".join(syls))
+        py_str = "'".join(syls)
+        readings = out.setdefault(simp, [])
+        if py_str not in readings:
+            readings.append(py_str)
     return out
 
 
@@ -223,15 +227,19 @@ def main() -> None:
         f"{len(cedict_pys)} CC-CEDICT, {len(thuocl_freqs)} THUOCL, {len(jieba_freqs)} Jieba"
     )
 
-    def resolve_pinyin(w: str) -> str | None:
+    def resolve_pinyins(w: str) -> list[str]:
         if w in cedict_pys:
             return cedict_pys[w]
         if w in phrase_pys:
-            return "'".join(phrase_pys[w].split())
+            return ["'".join(phrase_pys[w].split())]
         parts = [char_pys[c][0] for c in w if c in char_pys]
         if len(parts) == len(w):
-            return "'".join(parts)
-        return None
+            return ["'".join(parts)]
+        return []
+
+    def resolve_pinyin(w: str) -> str | None:
+        pys = resolve_pinyins(w)
+        return pys[0] if pys else None
 
     # 1. Calibrate existing multi-char entries using the 4-corpus rank ensemble!
     recalibrated = 0
@@ -261,12 +269,28 @@ def main() -> None:
     added_jieba = 0
 
     def try_add(w: str, py: str | None, lp: float) -> bool:
-        if not py or w in existing_words or is_spam(w) or (py, w) in existing_pairs:
+        if not py or is_spam(w) or (py, w) in existing_pairs:
             return False
         zh.append((py, w, lp))
         existing_words.add(w)
         existing_pairs.add((py, w))
         return True
+
+    # Ensure alternate valid polyphone readings from CC-CEDICT are never locked out!
+    added_polyphones = 0
+    for w, pys in cedict_pys.items():
+        if len(pys) > 1 and not is_spam(w):
+            base_lp = rank_to_log_prob(
+                subtlex_ranks.get(w),
+                blcu_ranks.get(w),
+                bili_ranks.get(w),
+                novel_ranks.get(w),
+            ) or -5.5
+            for alt_idx, py in enumerate(pys):
+                if try_add(w, py, round(base_lp - 0.15 * alt_idx, 4)):
+                    added_polyphones += 1
+    if added_polyphones:
+        print(f"  Preserved {added_polyphones:,} additional CC-CEDICT polyphone readings")
 
     # 2. Add missing words from the 4-corpus ensemble (require either BLCU/SUBTLEX OR
     # top-60K Bilibili/Webnovel OR corroborated by CC-CEDICT/THUOCL/Jieba so zero noise sneaks in!)

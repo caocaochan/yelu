@@ -92,15 +92,16 @@ pub struct PersonalMemory {
     english_words: HashMap<String, String>,
 
     /// Personal unigrams, bigrams, trigrams with exponential time decay.
+    /// Nested maps allow zero-allocation `&str` lookups on every lattice edge!
     unigrams: HashMap<String, DecayedStat>,
     bigrams: HashMap<String, HashMap<String, DecayedStat>>,
-    trigrams: HashMap<String, HashMap<String, DecayedStat>>,
+    trigrams: HashMap<String, HashMap<String, HashMap<String, DecayedStat>>>,
 
-    /// Per-app word preference counters: `(AppContext, word) -> DecayedStat`.
-    app_prefs: HashMap<(AppContext, String), DecayedStat>,
+    /// Per-app word preference counters: `AppContext -> word -> DecayedStat` (zero-alloc lookup).
+    app_prefs: HashMap<AppContext, HashMap<String, DecayedStat>>,
 
-    /// Layer 2: Active negative feedback (context-specific demotions + permanent ban list).
-    demotions: HashMap<(String, String), f32>,
+    /// Layer 2: Active negative feedback (context -> word -> penalty, plus permanent ban list).
+    demotions: HashMap<String, HashMap<String, f32>>,
     banned: HashSet<String>,
 
     /// Layer 3: Continuous Neural Cache (kNN-LM ring buffer).
@@ -178,8 +179,11 @@ impl PersonalMemory {
         let now = self.tick;
         let hl = self.half_life_ticks;
 
-        // If user explicitly committed a word, remove any previous ban/demotion for it.
+        // If user explicitly committed a word, remove any previous ban or global demotion for it.
         self.banned.remove(committed_text);
+        if let Some(global_map) = self.demotions.get_mut("") {
+            global_map.remove(committed_text);
+        }
 
         if let Some(raw) = raw_input {
             let key = raw.to_ascii_lowercase().replace(' ', "'");
@@ -208,7 +212,14 @@ impl PersonalMemory {
             if tok.is_empty() {
                 continue;
             }
-            if tok.bytes().all(|b| b.is_ascii_graphic()) && tok.len() >= 2 {
+            // Only remember an ASCII token as a learned English word if it's NOT a plain lowercase
+            // Mandarin Pinyin sequence (prevents pressing Enter on `women` from turning `"women"`
+            // into a high-priority English word that beats `"我们"`!).
+            if tok.bytes().all(|b| b.is_ascii_graphic())
+                && tok.len() >= 2
+                && (tok.bytes().any(|b| b.is_ascii_uppercase() || matches!(b, b'_' | b'-'))
+                    || !crate::pinyin::is_clean_pinyin_sequence(&tok.to_ascii_lowercase()))
+            {
                 self.english_words
                     .insert(tok.to_ascii_lowercase(), tok.clone());
             }
@@ -222,7 +233,9 @@ impl PersonalMemory {
                 });
 
             self.app_prefs
-                .entry((app, tok.clone()))
+                .entry(app)
+                .or_default()
+                .entry(tok.clone())
                 .and_modify(|s| s.bump(now, hl, 1.0))
                 .or_insert(DecayedStat {
                     count: 1.0,
@@ -240,15 +253,21 @@ impl PersonalMemory {
                         last_tick: now,
                     });
                 // Clear any demotion for `(prev1, tok)` since user intentionally chose it.
-                self.demotions.remove(&(prev1.clone(), tok.clone()));
+                if let Some(dmap) = self.demotions.get_mut(prev1.as_str()) {
+                    dmap.remove(tok.as_str());
+                }
+            }
+            if let Some(global_map) = self.demotions.get_mut("") {
+                global_map.remove(tok.as_str());
             }
 
             if rolling.len() >= 2 {
                 let prev2 = &rolling[rolling.len() - 2];
                 let prev1 = &rolling[rolling.len() - 1];
-                let tkey = format!("{prev2}\x1f{prev1}");
                 self.trigrams
-                    .entry(tkey)
+                    .entry(prev2.clone())
+                    .or_default()
+                    .entry(prev1.clone())
                     .or_default()
                     .entry(tok.clone())
                     .and_modify(|s| s.bump(now, hl, 2.0))
@@ -299,8 +318,27 @@ impl PersonalMemory {
     /// (or immediately backspaced).
     pub fn record_skip(&mut self, prev1: Option<&str>, skipped: &str) {
         let ctx = prev1.unwrap_or("").to_string();
-        let pen = self.demotions.entry((ctx, skipped.to_string())).or_insert(0.0);
+        let pen = self
+            .demotions
+            .entry(ctx)
+            .or_default()
+            .entry(skipped.to_string())
+            .or_insert(0.0);
         *pen = (*pen + 1.1).min(6.0);
+    }
+
+    /// Return combined contextual + global demotion penalty for `word` (zero heap allocations).
+    pub fn demotion_penalty(&self, prev1: Option<&str>, word: &str) -> f32 {
+        let mut pen = 0.0f32;
+        if let Some(p1) = prev1 {
+            if let Some(d) = self.demotions.get(p1).and_then(|m| m.get(word)) {
+                pen += *d;
+            }
+        }
+        if let Some(gd) = self.demotions.get("").and_then(|m| m.get(word)) {
+            pen += *gd * 0.6;
+        }
+        pen
     }
 
     /// Layer 2: Permanently ban/forget a candidate (`Ctrl+Del` hotkey).
@@ -313,10 +351,13 @@ impl PersonalMemory {
         for map in self.bigrams.values_mut() {
             map.remove(word);
         }
-        for map in self.trigrams.values_mut() {
-            map.remove(word);
+        for p1_map in self.trigrams.values_mut() {
+            for map in p1_map.values_mut() {
+                map.remove(word);
+            }
         }
         self.knn_ring.retain(|e| e.token != word);
+        self.knn_write_idx = self.knn_ring.len() % self.knn_capacity;
     }
 
     pub fn unban_candidate(&mut self, word: &str) {
@@ -349,7 +390,8 @@ impl PersonalMemory {
         out
     }
 
-    /// Compute combined personal adaptation bonus/penalty for a candidate token in context.
+    /// Compute combined personal adaptation bonus/penalty for a candidate token in context
+    /// with ZERO heap allocations!
     pub fn score_candidate(
         &self,
         prev2: Option<&str>,
@@ -364,33 +406,28 @@ impl PersonalMemory {
             bonus += (1.0 + eff).ln() * 0.45;
         }
 
-        if let Some(stat) = self.app_prefs.get(&(app, word.to_string())) {
+        if let Some(stat) = self.app_prefs.get(&app).and_then(|m| m.get(word)) {
             let eff = stat.decayed(self.tick, self.half_life_ticks);
             bonus += (1.0 + eff).ln() * 0.55;
         }
 
         if let Some(p1) = prev1 {
-            if let Some(map) = self.bigrams.get(p1) {
-                if let Some(stat) = map.get(word) {
-                    let eff = stat.decayed(self.tick, self.half_life_ticks);
-                    bonus += (1.0 + eff).ln() * 1.15;
-                }
-            }
-            if let Some(&dem) = self.demotions.get(&(p1.to_string(), word.to_string())) {
-                bonus -= dem;
+            if let Some(stat) = self.bigrams.get(p1).and_then(|m| m.get(word)) {
+                let eff = stat.decayed(self.tick, self.half_life_ticks);
+                bonus += (1.0 + eff).ln() * 1.15;
             }
         }
-        if let Some(&global_dem) = self.demotions.get(&(String::new(), word.to_string())) {
-            bonus -= global_dem * 0.6;
-        }
+        bonus -= self.demotion_penalty(prev1, word);
 
         if let (Some(p2), Some(p1)) = (prev2, prev1) {
-            let tkey = format!("{p2}\x1f{p1}");
-            if let Some(map) = self.trigrams.get(&tkey) {
-                if let Some(stat) = map.get(word) {
-                    let eff = stat.decayed(self.tick, self.half_life_ticks);
-                    bonus += (1.0 + eff).ln() * 1.5;
-                }
+            if let Some(stat) = self
+                .trigrams
+                .get(p2)
+                .and_then(|m| m.get(p1))
+                .and_then(|m| m.get(word))
+            {
+                let eff = stat.decayed(self.tick, self.half_life_ticks);
+                bonus += (1.0 + eff).ln() * 1.5;
             }
         }
 
@@ -410,8 +447,7 @@ impl PersonalMemory {
 
         // Layer 1: Personal trigrams & bigrams
         if let (Some(p2), Some(p1)) = (prev2, prev1) {
-            let tkey = format!("{p2}\x1f{p1}");
-            if let Some(map) = self.trigrams.get(&tkey) {
+            if let Some(map) = self.trigrams.get(p2).and_then(|m| m.get(p1)) {
                 for (w, stat) in map {
                     if self.banned.contains(w) {
                         continue;
@@ -470,9 +506,11 @@ impl PersonalMemory {
 
         // Apply Layer 2 demotions
         if let Some(p1) = prev1 {
-            for (w, s) in &mut scores {
-                if let Some(&dem) = self.demotions.get(&(p1.to_string(), w.clone())) {
-                    *s -= dem;
+            if let Some(dmap) = self.demotions.get(p1) {
+                for (w, s) in &mut scores {
+                    if let Some(&dem) = dmap.get(w.as_str()) {
+                        *s -= dem;
+                    }
                 }
             }
         }
@@ -526,32 +564,42 @@ impl PersonalMemory {
                 ));
             }
         }
-        for (k, nexts) in &self.trigrams {
-            let k_s = sanitize_tsv(k);
-            for (w, stat) in nexts {
+        for (p2, p1_map) in &self.trigrams {
+            let p2_s = sanitize_tsv(p2);
+            for (p1, nexts) in p1_map {
+                let p1_s = sanitize_tsv(p1);
+                for (w, stat) in nexts {
+                    if stat.decayed(self.tick, self.half_life_ticks) < 0.02 {
+                        continue;
+                    }
+                    out.push_str(&format!(
+                        "T\t{p2_s}\x1f{p1_s}\t{}\t{:.4}\t{}\n",
+                        sanitize_tsv(w),
+                        stat.count,
+                        stat.last_tick
+                    ));
+                }
+            }
+        }
+        for (app, words) in &self.app_prefs {
+            let app_s = app.as_str();
+            for (w, stat) in words {
+                if stat.decayed(self.tick, self.half_life_ticks) < 0.02 {
+                    continue;
+                }
                 out.push_str(&format!(
-                    "T\t{k_s}\t{}\t{:.4}\t{}\n",
+                    "A\t{app_s}\t{}\t{:.4}\t{}\n",
                     sanitize_tsv(w),
                     stat.count,
                     stat.last_tick
                 ));
             }
         }
-        for ((app, w), stat) in &self.app_prefs {
-            out.push_str(&format!(
-                "A\t{}\t{}\t{:.4}\t{}\n",
-                app.as_str(),
-                sanitize_tsv(w),
-                stat.count,
-                stat.last_tick
-            ));
-        }
-        for ((ctx, w), pen) in &self.demotions {
-            out.push_str(&format!(
-                "D\t{}\t{}\t{pen:.4}\n",
-                sanitize_tsv(ctx),
-                sanitize_tsv(w)
-            ));
+        for (ctx, words) in &self.demotions {
+            let ctx_s = sanitize_tsv(ctx);
+            for (w, pen) in words {
+                out.push_str(&format!("D\t{ctx_s}\t{}\t{pen:.4}\n", sanitize_tsv(w)));
+            }
         }
         for w in &self.banned {
             out.push_str(&format!("BAN\t{}\n", sanitize_tsv(w)));
@@ -618,8 +666,24 @@ impl PersonalMemory {
                         );
                 }
                 ["T", k, w, cnt, lt] => {
-                    mem.trigrams
-                        .entry((*k).to_string())
+                    if let Some((p2, p1)) = k.split_once('\x1f') {
+                        mem.trigrams
+                            .entry(p2.to_string())
+                            .or_default()
+                            .entry(p1.to_string())
+                            .or_default()
+                            .insert(
+                                (*w).to_string(),
+                                DecayedStat {
+                                    count: cnt.parse().unwrap_or(1.0),
+                                    last_tick: lt.parse().unwrap_or(1),
+                                },
+                            );
+                    }
+                }
+                ["A", app, w, cnt, lt] => {
+                    mem.app_prefs
+                        .entry(AppContext::from_str_tag(app))
                         .or_default()
                         .insert(
                             (*w).to_string(),
@@ -629,20 +693,11 @@ impl PersonalMemory {
                             },
                         );
                 }
-                ["A", app, w, cnt, lt] => {
-                    mem.app_prefs.insert(
-                        (AppContext::from_str_tag(app), (*w).to_string()),
-                        DecayedStat {
-                            count: cnt.parse().unwrap_or(1.0),
-                            last_tick: lt.parse().unwrap_or(1),
-                        },
-                    );
-                }
                 ["D", ctx, w, pen] => {
-                    mem.demotions.insert(
-                        ((*ctx).to_string(), (*w).to_string()),
-                        pen.parse().unwrap_or(1.0),
-                    );
+                    mem.demotions
+                        .entry((*ctx).to_string())
+                        .or_default()
+                        .insert((*w).to_string(), pen.parse().unwrap_or(1.0));
                 }
                 ["BAN", w] => {
                     mem.banned.insert((*w).to_string());

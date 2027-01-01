@@ -22,7 +22,7 @@ MAGIC = b"IMEDICT1"
 SPAM_KEYWORDS = (
     "老虎机", "棋牌", "博彩", "赌场", "娱乐城", "时时彩", "六合彩",
     "捕鱼", "炸金花", "百家乐", "葡京", "威尼斯人", "太阳城", "赌博",
-    "色情", "裸聊", "代孕", "办证", "外围女", "一夜情", "澳门",
+    "色情", "裸聊", "代孕", "办证", "外围女", "一夜情", "澳门威尼斯", "澳门葡京", "澳门赌场",
 )
 
 
@@ -123,7 +123,8 @@ def main():
     root = pathlib.Path(__file__).resolve().parent.parent
     parser = argparse.ArgumentParser()
     parser.add_argument("--dict", type=pathlib.Path, default=root / "data" / "ime_full.imedict")
-    parser.add_argument("--shards-dir", type=pathlib.Path, default=root / "data" / "shards_v2")
+    parser.add_argument("--shards-dir", type=pathlib.Path, default=root / "data" / "shards_v3")
+    parser.add_argument("--max-trigrams", type=int, default=30_000)
     args = parser.parse_args()
 
     dict_path = args.dict
@@ -205,6 +206,13 @@ def main():
         if id1 not in max_right_cnt:
             max_right_cnt[id1] = int(cnt)
 
+    # Build word -> known multi-syllable pinyin readings from base lexicon so polyphonic
+    # compounds (`音乐`, `长大`, `便宜`, `行长`) NEVER get corrupted by single-char fallback!
+    word_to_pys: dict[str, list[str]] = defaultdict(list)
+    for py, w, _lp in zh:
+        if len(w) >= 2 and py not in word_to_pys[w]:
+            word_to_pys[w].append(py)
+
     # 3. Promote everyday 2-to-4-char COMPLETE Chinese words/phrases from the conversational corpus
     #    (captures spoken combos like 我是, 你的, 我的, 不是, 就是, 这是 and calibrates everyday
     #     spoken words like 我是/老师 above Wikipedia/web words like 网上/历史!)
@@ -218,22 +226,26 @@ def main():
         cnt = int(unigram_counts[tid])
         if cnt < 40:
             continue
-        if not all(ch in char_best_py for ch in tok):
+        known_pys = word_to_pys.get(tok)
+        if known_pys:
+            target_pys = known_pys
+        elif all(ch in char_best_py for ch in tok):
+            target_pys = ["'".join(char_best_py[ch] for ch in tok)]
+        else:
             continue
-        py = "'".join(char_best_py[ch] for ch in tok)
-        old_lp = existing_zh_pairs.get((py, tok))
-        if old_lp is None:
-            # Reject incomplete fragments where >55% of occurrences are followed by 1 fixed token
-            right_ratio = float(max_right_cnt.get(tid, 0)) / float(cnt)
-            if right_ratio >= 0.55:
-                skipped_fragments += 1
-                continue
         cal_lp = max(-5.8, min(-0.85, -1.55 + 0.85 * math.log(float(cnt) / ref_count)))
-        if old_lp is None:
-            existing_zh_pairs[(py, tok)] = cal_lp
-            added_vocab_phrases += 1
-        elif cnt >= 250 and cal_lp > old_lp + 0.25:
-            existing_zh_pairs[(py, tok)] = max(old_lp, cal_lp)
+        for py in target_pys:
+            old_lp = existing_zh_pairs.get((py, tok))
+            if old_lp is None:
+                # Reject incomplete fragments where >55% of occurrences are followed by 1 fixed token
+                right_ratio = float(max_right_cnt.get(tid, 0)) / float(cnt)
+                if right_ratio >= 0.55:
+                    skipped_fragments += 1
+                    continue
+                existing_zh_pairs[(py, tok)] = cal_lp
+                added_vocab_phrases += 1
+            elif cnt >= 250 and cal_lp > old_lp + 0.25:
+                existing_zh_pairs[(py, tok)] = max(old_lp, cal_lp)
     print(f"  Promoted {added_vocab_phrases:,} complete spoken phrases (filtered out {skipped_fragments:,} fragments)")
 
     # 4. Extract top 100,000 clean Chinese/bilingual conversational bigrams
@@ -281,17 +293,55 @@ def main():
         if added_bg >= 100_000 and added_2char >= 2_500:
             break
 
+    # 5. Extract top clean Chinese conversational trigrams (`w1, w2, w3`) so Stage-1 N-gram LM
+    #    has real 3-token context instead of only 19 seed trigrams!
+    trigram_map: dict[tuple[str, str, str], float] = {
+        (w1, w2, w3): lp
+        for w1, w2, w3, lp in orig_trigrams
+        if not (is_spam(w1) or is_spam(w2) or is_spam(w3))
+    }
+    added_tg = 0
+    if args.max_trigrams > 0 and len(arr) >= 3:
+        t1 = arr[:-2].astype(np.uint64)
+        t2 = arr[1:-1].astype(np.uint64)
+        t3 = arr[2:].astype(np.uint64)
+        tvalid = (t1 >= 6) & (t2 >= 6) & (t3 >= 6)
+        tkeys = (t1[tvalid] << 32) | (t2[tvalid] << 16) | t3[tvalid]
+        ut_keys, ut_counts = np.unique(tkeys, return_counts=True)
+        tmask = ut_counts >= 15
+        ut_keys = ut_keys[tmask]
+        ut_counts = ut_counts[tmask]
+        torder = np.argsort(-ut_counts)
+        bg_counts_lookup = {int(k): int(c) for k, c in zip(uniq_keys, counts)}
+        for k, cnt in zip(ut_keys[torder], ut_counts[torder]):
+            id1 = int((k >> 32) & 0xFFFF)
+            id2 = int((k >> 16) & 0xFFFF)
+            id3 = int(k & 0xFFFF)
+            w1, w2, w3 = id_to_tok[id1], id_to_tok[id2], id_to_tok[id3]
+            if not (is_cjk_str(w1) and is_cjk_str(w2) and is_cjk_str(w3)):
+                continue
+            if is_spam(w1) or is_spam(w2) or is_spam(w3):
+                continue
+            bg_c = float(bg_counts_lookup.get((id1 << 16) | id2, int(cnt))) + 5.0
+            lp = max(-8.5, min(-0.15, math.log(float(cnt) / bg_c)))
+            if (w1, w2, w3) not in trigram_map:
+                trigram_map[(w1, w2, w3)] = lp
+                added_tg += 1
+                if added_tg >= args.max_trigrams:
+                    break
+
     new_zh = [(py, word, lp) for (py, word), lp in existing_zh_pairs.items()]
     new_bigrams = [(w1, w2, lp) for (w1, w2), lp in bigram_map.items()]
+    new_trigrams = [(w1, w2, w3, lp) for (w1, w2, w3), lp in trigram_map.items()]
 
     for py, w in [("wo'shi", "我是"), ("wan'shang", "晚上"), ("ni'de", "你的"), ("nan'dao", "难道"), ("lao'shi", "老师")]:
         print(f"  Check ({py}, {w}) -> log_prob = {existing_zh_pairs.get((py, w))}")
 
-    write_imedict(dict_path, new_zh, en, new_bigrams, orig_trigrams)
+    write_imedict(dict_path, new_zh, en, new_bigrams, new_trigrams)
     print(
         f"Updated {dict_path} ({dict_path.stat().st_size / (1024*1024):.2f} MB): "
         f"{len(new_zh):,} ZH (+{added_vocab_phrases:,} corpus phrases, +{added_2char:,} 2-char), "
-        f"{len(en):,} EN, {len(new_bigrams):,} bigrams (+{added_bg:,}), {len(orig_trigrams):,} trigrams"
+        f"{len(en):,} EN, {len(new_bigrams):,} bigrams (+{added_bg:,}), {len(new_trigrams):,} trigrams (+{added_tg:,})"
     )
 
 

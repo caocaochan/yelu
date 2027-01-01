@@ -16,7 +16,7 @@ use ime_ipc::{
     INSTALL_LAYOUT_TIP_STR, LANGID_ZH_CN,
 };
 use windows::core::{s, w, GUID, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, BOOL, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, FreeLibrary, BOOL, HANDLE};
 use windows::Win32::Security::{
     AdjustTokenPrivileges, DuplicateTokenEx, LookupPrivilegeValueW, SecurityImpersonation,
     TokenPrimary, LUID_AND_ATTRIBUTES, SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES,
@@ -28,8 +28,9 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Registry::{
-    RegCreateKeyExW, RegDeleteTreeW, RegSetValueExW, HKEY_LOCAL_MACHINE, KEY_WOW64_32KEY,
-    KEY_WOW64_64KEY, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteKeyExW, RegDeleteTreeW, RegOpenKeyExW, RegSetValueExW,
+    HKEY_LOCAL_MACHINE, KEY_WOW64_32KEY, KEY_WOW64_64KEY, KEY_WRITE, REG_DWORD,
+    REG_OPTION_NON_VOLATILE, REG_SAM_FLAGS, REG_SZ,
 };
 use windows::Win32::System::Threading::{
     CreateProcessWithTokenW, GetCurrentProcess, OpenProcess, OpenProcessToken,
@@ -38,19 +39,20 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::HKL;
 use windows::Win32::UI::TextServices::{
-    CLSID_TF_CategoryMgr, CLSID_TF_InputProcessorProfiles, GUID_TFCAT_TIPCAP_COMLESS,
-    GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT, GUID_TFCAT_TIPCAP_INPUTMODECOMPARTMENT,
-    GUID_TFCAT_TIPCAP_SECUREMODE, GUID_TFCAT_TIPCAP_SYSTRAYSUPPORT,
-    GUID_TFCAT_TIPCAP_UIELEMENTENABLED, GUID_TFCAT_TIP_KEYBOARD, ITfCategoryMgr,
-    ITfInputProcessorProfileMgr, ITfInputProcessorProfiles, ITfTextInputProcessor,
+    CLSID_TF_CategoryMgr, CLSID_TF_InputProcessorProfiles, GUID_TFCAT_DISPLAYATTRIBUTEPROVIDER,
+    GUID_TFCAT_TIPCAP_COMLESS, GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT,
+    GUID_TFCAT_TIPCAP_INPUTMODECOMPARTMENT, GUID_TFCAT_TIPCAP_SECUREMODE,
+    GUID_TFCAT_TIPCAP_SYSTRAYSUPPORT, GUID_TFCAT_TIPCAP_UIELEMENTENABLED, GUID_TFCAT_TIP_KEYBOARD,
+    ITfCategoryMgr, ITfInputProcessorProfileMgr, ITfInputProcessorProfiles, ITfTextInputProcessor,
     ITfTextInputProcessorEx, TF_IPPMF_DONTCARECURRENTINPUTLANGUAGE, TF_IPPMF_FORSESSION,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId};
 
 const ILOT_UNINSTALL: u32 = 0x0000_0001;
 
-const TSF_CATEGORIES: [GUID; 7] = [
+const TSF_CATEGORIES: [GUID; 8] = [
     GUID_TFCAT_TIP_KEYBOARD,
+    GUID_TFCAT_DISPLAYATTRIBUTEPROVIDER,
     GUID_TFCAT_TIPCAP_SECUREMODE,
     GUID_TFCAT_TIPCAP_UIELEMENTENABLED,
     GUID_TFCAT_TIPCAP_INPUTMODECOMPARTMENT,
@@ -99,7 +101,13 @@ fn main() {
             }
         }
         "deactivate-user" => {
-            call_install_layout_or_tip(INSTALL_LAYOUT_TIP_STR, ILOT_UNINSTALL);
+            // Deactivate in BOTH current (possibly elevated Admin) HKCU AND logged-in desktop user's HKCU!
+    call_install_layout_or_tip(INSTALL_LAYOUT_TIP_STR, ILOT_UNINSTALL);
+    if let Ok(exe) = env::current_exe() {
+        if let Some(exe_s) = exe.to_str() {
+            let _ = launch_as_desktop_user(exe_s, &["deactivate-user".to_string()], true);
+        }
+    }
             Ok(())
         }
         "diagnose" => diagnose(),
@@ -143,6 +151,8 @@ fn install(
     if let Some(p32) = dll32 {
         register_com_server(p32, KEY_WOW64_32KEY.0)?;
         println!("[ime-reg] Registered 32-bit WoW64 COM server -> {}", p32.display());
+    } else {
+        unregister_com_server(KEY_WOW64_32KEY.0);
     }
 
     // Register TIP CLSID first via ITfInputProcessorProfiles::Register (official TSF requirement)
@@ -442,7 +452,13 @@ fn uninstall() -> windows::core::Result<()> {
     let clsid = GUID::from_u128(CLSID_TIP_U128);
     let profile = GUID::from_u128(GUID_PROFILE_U128);
 
+    // Deactivate in BOTH current (possibly elevated Admin) HKCU AND logged-in desktop user's HKCU!
     call_install_layout_or_tip(INSTALL_LAYOUT_TIP_STR, ILOT_UNINSTALL);
+    if let Ok(exe) = env::current_exe() {
+        if let Some(exe_s) = exe.to_str() {
+            let _ = launch_as_desktop_user(exe_s, &["deactivate-user".to_string()], true);
+        }
+    }
 
     if let Ok(cat_mgr) =
         unsafe { CoCreateInstance::<_, ITfCategoryMgr>(&CLSID_TF_CategoryMgr, None, CLSCTX_INPROC_SERVER) }
@@ -490,25 +506,25 @@ fn register_com_server(dll_path: &std::path::Path, wow_flag: u32) -> windows::co
 }
 
 fn unregister_com_server(wow_flag: u32) {
-    let key_w = to_wide(&format!(r"SOFTWARE\Classes\CLSID\{CLSID_TIP_STR}"));
-    let mut hkey = windows::Win32::System::Registry::HKEY::default();
+    // Open parent `SOFTWARE\Classes\CLSID` and remove both subtrees AND the CLSID key itself
+    // so zero empty orphan CLSID keys remain in HKLM64 or HKLM32!
+    let parent_w = to_wide(r"SOFTWARE\Classes\CLSID");
+    let child_w = to_wide(CLSID_TIP_STR);
+    let mut hparent = windows::Win32::System::Registry::HKEY::default();
     let res = unsafe {
-        RegCreateKeyExW(
+        RegOpenKeyExW(
             HKEY_LOCAL_MACHINE,
-            PCWSTR(key_w.as_ptr()),
+            PCWSTR(parent_w.as_ptr()),
             0,
-            None,
-            REG_OPTION_NON_VOLATILE,
-            windows::Win32::System::Registry::REG_SAM_FLAGS(KEY_WRITE.0 | wow_flag),
-            None,
-            &mut hkey,
-            None,
+            REG_SAM_FLAGS(KEY_WRITE.0 | wow_flag),
+            &mut hparent,
         )
     };
     if res.is_ok() {
         unsafe {
-            let _ = RegDeleteTreeW(hkey, None);
-            let _ = windows::Win32::System::Registry::RegCloseKey(hkey);
+            let _ = RegDeleteTreeW(hparent, PCWSTR(child_w.as_ptr()));
+            let _ = RegDeleteKeyExW(hparent, PCWSTR(child_w.as_ptr()), wow_flag, 0);
+            let _ = RegCloseKey(hparent);
         }
     }
 }
@@ -596,6 +612,9 @@ fn call_install_layout_or_tip(tip: &str, flags: u32) {
         let func: FnInstallLayoutOrTip = unsafe { std::mem::transmute(proc_addr) };
         let wide = to_wide(tip);
         let _ = unsafe { func(PCWSTR(wide.as_ptr()), flags) };
+    }
+    unsafe {
+        let _ = FreeLibrary(hmod);
     }
 }
 

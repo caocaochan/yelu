@@ -16,14 +16,14 @@ mod pipe_client;
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
-use std::panic::catch_unwind;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use ime_ipc::{ClientRequest, DaemonResponse, CLSID_TIP_U128, WM_YELU_SELECT_CANDIDATE};
-use windows::core::{implement, w, IUnknown, Interface, GUID, HRESULT};
+use windows::core::{implement, w, BSTR, IUnknown, Interface, GUID, HRESULT};
 use windows::Win32::Foundation::{
     BOOL, CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, COLORREF, E_FAIL, HMODULE, HWND,
     LPARAM, LRESULT, POINT, RECT, S_FALSE, S_OK, WPARAM,
@@ -35,38 +35,45 @@ use windows::Win32::Graphics::Gdi::{
     DIB_RGB_COLORS, DT_CENTER, DT_NOCLIP, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_SEMIBOLD,
     OUT_TT_PRECIS, TRANSPARENT,
 };
-use windows::Win32::System::Com::{IClassFactory, IClassFactory_Impl};
+use windows::Win32::System::Com::{
+    CoCreateInstance, IClassFactory, IClassFactory_Impl, CLSCTX_INPROC_SERVER,
+};
 use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
 use windows::Win32::System::Ole::{CONNECT_E_CANNOTCONNECT, CONNECT_E_NOCONNECTION};
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
-use windows::Win32::System::SystemServices::{DLL_PROCESS_ATTACH, DLL_PROCESS_DETACH};
+use windows::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
 use windows::Win32::System::Threading::GetCurrentProcessId;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, GetKeyboardState, ToUnicode};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, GetKeyState, GetKeyboardState, ToUnicode,
+};
 use windows::Win32::UI::TextServices::{
-    GUID_COMPARTMENT_EMPTYCONTEXT, GUID_COMPARTMENT_KEYBOARD_DISABLED,
+    CLSID_TF_CategoryMgr, GUID_COMPARTMENT_EMPTYCONTEXT, GUID_COMPARTMENT_KEYBOARD_DISABLED,
     GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION, GUID_COMPARTMENT_KEYBOARD_OPENCLOSE,
-    GUID_LBI_INPUTMODE, ITfCompartment, ITfCompartmentEventSink, ITfCompartmentEventSink_Impl,
-    ITfCompartmentMgr, ITfComposition, ITfCompositionSink, ITfCompositionSink_Impl, ITfContext,
-    ITfContextComposition, ITfDocumentMgr, ITfEditSession, ITfEditSession_Impl,
-    ITfInsertAtSelection, ITfKeyEventSink, ITfKeyEventSink_Impl, ITfKeystrokeMgr, ITfLangBarItem,
-    ITfLangBarItemButton, ITfLangBarItemButton_Impl, ITfLangBarItemMgr, ITfLangBarItemSink,
-    ITfLangBarItem_Impl, ITfMenu, ITfRange, ITfSource, ITfSource_Impl, ITfTextInputProcessorEx,
+    GUID_LBI_INPUTMODE, GUID_PROP_ATTRIBUTE, IEnumTfDisplayAttributeInfo,
+    IEnumTfDisplayAttributeInfo_Impl, ITfCategoryMgr, ITfCompartment, ITfCompartmentEventSink,
+    ITfCompartmentEventSink_Impl, ITfCompartmentMgr, ITfComposition, ITfCompositionSink,
+    ITfCompositionSink_Impl, ITfContext, ITfContextComposition, ITfDisplayAttributeInfo,
+    ITfDisplayAttributeInfo_Impl, ITfDisplayAttributeProvider, ITfDisplayAttributeProvider_Impl,
+    ITfDocumentMgr, ITfEditSession, ITfEditSession_Impl, ITfInsertAtSelection, ITfKeyEventSink,
+    ITfKeyEventSink_Impl, ITfKeystrokeMgr, ITfLangBarItem, ITfLangBarItemButton,
+    ITfLangBarItemButton_Impl, ITfLangBarItemMgr, ITfLangBarItemSink, ITfLangBarItem_Impl,
+    ITfMenu, ITfRange, ITfSource, ITfSource_Impl, ITfTextInputProcessorEx,
     ITfTextInputProcessorEx_Impl, ITfTextInputProcessor_Impl, ITfThreadFocusSink,
     ITfThreadFocusSink_Impl, ITfThreadMgr, ITfThreadMgrEventSink, ITfThreadMgrEventSink_Impl,
-    INSERT_TEXT_AT_SELECTION_FLAGS, TF_ANCHOR_END, TF_ANCHOR_START,
-    TF_CONVERSIONMODE_ALPHANUMERIC, TF_CONVERSIONMODE_NATIVE, TF_DEFAULT_SELECTION,
-    TF_ES_ASYNCDONTCARE, TF_ES_READ, TF_ES_READWRITE, TF_IAS_QUERYONLY, TF_INVALID_COOKIE,
-    TF_LANGBARITEMINFO, TF_LBI_CLK_RIGHT, TF_LBI_ICON, TF_LBI_STATUS, TF_LBI_STYLE_BTN_BUTTON,
-    TF_LBI_STYLE_SHOWNINTRAY, TF_LBI_TEXT, TF_LBI_TOOLTIP, TF_MOD_CONTROL, TF_PRESERVEDKEY,
-    TF_SELECTION, TfLBIClick,
+    INSERT_TEXT_AT_SELECTION_FLAGS, TF_ANCHOR_END, TF_ANCHOR_START, TF_ATTR_INPUT,
+    TF_CONVERSIONMODE_ALPHANUMERIC, TF_CONVERSIONMODE_NATIVE, TF_CT_NONE, TF_DA_COLOR,
+    TF_DA_COLOR_0, TF_DEFAULT_SELECTION, TF_DISPLAYATTRIBUTE, TF_ES_ASYNCDONTCARE, TF_ES_READ,
+    TF_ES_READWRITE, TF_IAS_QUERYONLY, TF_INVALID_COOKIE, TF_LANGBARITEMINFO, TF_LBI_CLK_RIGHT,
+    TF_LBI_ICON, TF_LBI_STATUS, TF_LBI_STYLE_BTN_BUTTON, TF_LBI_STYLE_SHOWNINTRAY, TF_LBI_TEXT,
+    TF_LBI_TOOLTIP, TF_LS_DOT, TF_MOD_CONTROL, TF_PRESERVEDKEY, TF_SELECTION,
+    TS_SD_READONLY, TfLBIClick,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, ChangeWindowMessageFilterEx, CreateIconIndirect, CreateWindowExW,
     DefWindowProcW, DestroyWindow, GetClassNameW, GetCursorPos, GetGUIThreadInfo,
     GetSystemMetrics, GetWindowLongPtrW, GetWindowLongW, RegisterClassExW, SendMessageW,
-    SetWindowLongPtrW, UnregisterClassW, ASFW_ANY, CREATESTRUCTW, GUITHREADINFO, GWLP_USERDATA,
-    GWL_STYLE, HICON, HWND_MESSAGE, ICONINFO, MSGFLT_ALLOW, SM_CXSMICON, WM_CREATE, WM_NCDESTROY,
-    WNDCLASSEXW,
+    SetWindowLongPtrW, ASFW_ANY, CREATESTRUCTW, GUITHREADINFO, GWLP_USERDATA, GWL_STYLE, HICON,
+    HWND_MESSAGE, ICONINFO, MSGFLT_ALLOW, SM_CXSMICON, WM_CREATE, WM_NCDESTROY, WNDCLASSEXW,
 };
 
 use crate::pipe_client::PipeClient;
@@ -80,6 +87,10 @@ const ES_PASSWORD: i32 = 0x0020;
 
 pub const CLSID_LINGTYPE_TIP: GUID = GUID::from_u128(CLSID_TIP_U128);
 
+/// Display attribute GUID for Yelu's active preedit dotted underline (`TF_LS_DOT`).
+const GUID_DISPLAY_ATTR_INPUT: GUID =
+    GUID::from_u128(0x7A4C8E12_5B21_4D9A_9F3E_6C1D8E2B4A10);
+
 /// Preserved-key GUID for `Ctrl+Space` Chinese ↔ English passthrough toggle.
 const GUID_PRESERVEDKEY_TOGGLE_EN: GUID =
     GUID::from_u128(0x9E4B_2F10_7C3A_4D88_A102_5F6E_1B84_C901);
@@ -90,12 +101,9 @@ const PK_CTRL_SPACE: TF_PRESERVEDKEY = TF_PRESERVEDKEY {
 
 #[unsafe(no_mangle)]
 pub extern "system" fn DllMain(hinst: HMODULE, reason: u32, _reserved: *mut c_void) -> BOOL {
+    // Strictly adhere to Windows Loader Lock rules: never call USER32 (`UnregisterClassW`) here!
     if reason == DLL_PROCESS_ATTACH {
         DLL_HMODULE.store(hinst.0 as usize, Ordering::Relaxed);
-    } else if reason == DLL_PROCESS_DETACH {
-        unsafe {
-            let _ = UnregisterClassW(w!("YeluTsfClickCallbackClass"), hinst);
-        }
     }
     BOOL(1)
 }
@@ -123,7 +131,7 @@ pub extern "system" fn DllGetClassObject(
         if clsid != CLSID_LINGTYPE_TIP {
             return CLASS_E_CLASSNOTAVAILABLE;
         }
-        let factory: IClassFactory = LingTypeClassFactory.into();
+        let factory: IClassFactory = LingTypeClassFactory::new().into();
         unsafe { factory.query(riid, ppv) }
     })
     .unwrap_or(E_FAIL)
@@ -131,6 +139,19 @@ pub extern "system" fn DllGetClassObject(
 
 #[implement(IClassFactory)]
 struct LingTypeClassFactory;
+
+impl LingTypeClassFactory {
+    fn new() -> Self {
+        LIVE_OBJECTS.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for LingTypeClassFactory {
+    fn drop(&mut self) {
+        LIVE_OBJECTS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 impl IClassFactory_Impl for LingTypeClassFactory_Impl {
     fn CreateInstance(
@@ -172,15 +193,21 @@ struct TipInner {
     pipe: Rc<RefCell<PipeClient>>,
     session_id: u64,
     english_mode: Rc<Cell<bool>>,
-    is_password_field: bool,
+    smart_punctuation: Rc<Cell<bool>>,
+    shift_toggle: Rc<Cell<bool>>,
+    default_en_in_code: Rc<Cell<bool>>,
+    is_password_field: Rc<Cell<bool>>,
     is_code_app: bool,
     is_composing: Rc<Cell<bool>>,
     in_prediction_mode: Rc<Cell<bool>>,
     last_committed_cjk: Rc<Cell<bool>>,
     last_committed_ascii: Rc<Cell<bool>>,
+    input_attr_atom: u32,
     click_hwnd: Option<HWND>,
     shift_tap_armed: bool,
     shift_down_time: Option<Instant>,
+    shift_down_cursor: Option<POINT>,
+    pending_surrounding_refresh: bool,
 }
 
 fn notify_lang_bar_sinks(sinks: &Rc<RefCell<Vec<(u32, ITfLangBarItemSink)>>>) {
@@ -195,10 +222,14 @@ fn notify_lang_bar_sinks(sinks: &Rc<RefCell<Vec<(u32, ITfLangBarItemSink)>>>) {
     ITfThreadMgrEventSink,
     ITfThreadFocusSink,
     ITfKeyEventSink,
-    ITfCompositionSink
+    ITfCompositionSink,
+    ITfDisplayAttributeProvider
 )]
 struct LingTypeTip {
-    inner: RefCell<TipInner>,
+    // Boxed so `align_of::<LingTypeTip>() == align_of::<usize>()` (4 bytes on 32-bit i686 WoW64),
+    // preventing `#[repr(C)]` padding before `this` inside `windows-implement 0.58`'s generated
+    // `LingTypeTip_Impl` when an even number of interfaces are implemented!
+    inner: Box<RefCell<TipInner>>,
 }
 
 impl LingTypeTip {
@@ -214,7 +245,7 @@ impl LingTypeTip {
         let seq = NEXT_SESSION_SEQ.fetch_add(1, Ordering::Relaxed) & 0xFFFF_FFFF;
         let session_id = (pid << 32) | seq;
         Self {
-            inner: RefCell::new(TipInner {
+            inner: Box::new(RefCell::new(TipInner {
                 thread_mgr: None,
                 client_id: 0,
                 thread_mgr_sink_cookie: TF_INVALID_COOKIE,
@@ -227,16 +258,22 @@ impl LingTypeTip {
                 pipe: Rc::new(RefCell::new(PipeClient::new(hmod))),
                 session_id,
                 english_mode: Rc::new(Cell::new(false)),
-                is_password_field: false,
+                smart_punctuation: Rc::new(Cell::new(true)),
+                shift_toggle: Rc::new(Cell::new(true)),
+                default_en_in_code: Rc::new(Cell::new(false)),
+                is_password_field: Rc::new(Cell::new(false)),
                 is_code_app: false,
                 is_composing: Rc::new(Cell::new(false)),
                 in_prediction_mode: Rc::new(Cell::new(false)),
                 last_committed_cjk: Rc::new(Cell::new(false)),
                 last_committed_ascii: Rc::new(Cell::new(false)),
+                input_attr_atom: 0,
                 click_hwnd: None,
                 shift_tap_armed: false,
                 shift_down_time: None,
-            }),
+                shift_down_cursor: None,
+                pending_surrounding_refresh: false,
+            })),
         }
     }
 }
@@ -291,6 +328,16 @@ impl LingTypeTip_Impl {
             let _ = unsafe { km.PreserveKey(tid, &GUID_PRESERVEDKEY_TOGGLE_EN, &PK_CTRL_SPACE, &desc) };
         }
 
+        // Register our dotted-underline display attribute GUID atom so inline preedit renders
+        // with a crisp native TSF dotted underline in Notepad, Chrome, VS Code, Word, and UWP apps!
+        let attr_atom = unsafe {
+            CoCreateInstance::<_, ITfCategoryMgr>(&CLSID_TF_CategoryMgr, None, CLSCTX_INPROC_SERVER)
+                .ok()
+                .and_then(|cat| cat.RegisterGUID(&GUID_DISPLAY_ATTR_INPUT).ok())
+                .unwrap_or(0)
+        };
+        self.inner.borrow_mut().input_attr_atom = attr_atom;
+
         // Initialize compartments FIRST (OPEN=1, CONVERSION=NATIVE) before adding the taskbar
         // GUID_LBI_INPUTMODE button, and advise standalone ITfCompartmentEventSink ONLY on
         // GUID_COMPARTMENT_KEYBOARD_OPENCLOSE (which Windows 11's `Ctrl+Space` toggles!).
@@ -305,12 +352,15 @@ impl LingTypeTip_Impl {
         };
 
         if openclose_comp_opt.is_some() || conv_comp_opt.is_some() {
-            let (en_rc, upd_rc, sinks_rc, pipe_rc, sid) = {
+            let (en_rc, upd_rc, sinks_rc, comp_rc, composing_rc, pred_rc, pipe_rc, sid) = {
                 let inner = self.inner.borrow();
                 (
                     inner.english_mode.clone(),
                     inner.updating_compartment.clone(),
                     inner.lang_bar_sinks.clone(),
+                    inner.composition.clone(),
+                    inner.is_composing.clone(),
+                    inner.in_prediction_mode.clone(),
                     inner.pipe.clone(),
                     inner.session_id,
                 )
@@ -321,10 +371,15 @@ impl LingTypeTip_Impl {
                 let _ = unsafe { comp.SetValue(tid, &var) };
                 if let Ok(src) = comp.cast::<ITfSource>() {
                     let csink: ITfCompartmentEventSink = CompartmentSink::new(
+                        tm.clone(),
+                        tid,
                         comp.clone(),
                         en_rc,
                         upd_rc.clone(),
                         sinks_rc,
+                        comp_rc,
+                        composing_rc,
+                        pred_rc,
                         pipe_rc,
                         sid,
                     )
@@ -343,20 +398,27 @@ impl LingTypeTip_Impl {
 
         // Register native Windows 11 Language Bar Input Mode button ("中" / "英") via GUID_LBI_INPUTMODE
         if let Ok(lb_mgr) = tm.cast::<ITfLangBarItemMgr>() {
-            let (en_rc, upd_rc, sinks_rc, pipe_rc, sid) = {
+            let (en_rc, upd_rc, sinks_rc, comp_rc, composing_rc, pred_rc, pipe_rc, sid) = {
                 let inner = self.inner.borrow();
                 (
                     inner.english_mode.clone(),
                     inner.updating_compartment.clone(),
                     inner.lang_bar_sinks.clone(),
+                    inner.composition.clone(),
+                    inner.is_composing.clone(),
+                    inner.in_prediction_mode.clone(),
                     inner.pipe.clone(),
                     inner.session_id,
                 )
             };
             let btn: ITfLangBarItemButton = LingTypeLangBarButton::new(
+                tm.clone(),
                 en_rc,
                 upd_rc,
                 sinks_rc,
+                comp_rc,
+                composing_rc,
+                pred_rc,
                 openclose_comp_opt,
                 conv_comp_opt,
                 tid,
@@ -374,15 +436,20 @@ impl LingTypeTip_Impl {
 
         // Create UIPI-whitelisted message-only callback window on this STA thread so clicking
         // candidates in `ime-daemon`'s popup commits directly inside the host process (even elevated/admin!).
+        let comp_sink_for_click: Option<ITfCompositionSink> = unsafe { self.cast().ok() };
         let click_hwnd = {
             let inner = self.inner.borrow();
             create_click_callback_window(ClickCallbackState {
                 thread_mgr: tm.clone(),
                 client_id: tid,
                 composition: inner.composition.clone(),
+                comp_sink: comp_sink_for_click,
+                input_attr_atom: inner.input_attr_atom,
                 pipe: inner.pipe.clone(),
                 session_id: inner.session_id,
                 english_mode: inner.english_mode.clone(),
+                smart_punctuation: inner.smart_punctuation.clone(),
+                is_password_field: inner.is_password_field.clone(),
                 is_composing: inner.is_composing.clone(),
                 in_prediction_mode: inner.in_prediction_mode.clone(),
                 last_committed_cjk: inner.last_committed_cjk.clone(),
@@ -397,19 +464,21 @@ impl LingTypeTip_Impl {
         trace_log(&format!("ActivateEx OK in `{proc_name}` tid={tid} pw={is_pw} code={is_code}"));
         let (pipe_rc, sid) = {
             let mut inner = self.inner.borrow_mut();
-            inner.is_password_field = is_pw;
+            inner.is_password_field.set(is_pw);
             inner.is_code_app = is_code;
             inner.click_hwnd = click_hwnd;
             inner.last_committed_ascii.set(false);
             inner.shift_tap_armed = false;
             inner.shift_down_time = None;
+            inner.shift_down_cursor = None;
             (inner.pipe.clone(), inner.session_id)
         };
-        let _ = pipe_rc.borrow_mut().send(&ClientRequest::FocusChanged {
+        let focus_resp = pipe_rc.borrow_mut().send(&ClientRequest::FocusChanged {
             session_id: sid,
             process_name: proc_name,
             is_password_field: is_pw,
         });
+        self.apply_config_response(focus_resp, is_code, None);
         if let Some(ch) = click_hwnd {
             let _ = pipe_rc
                 .borrow_mut()
@@ -421,32 +490,61 @@ impl LingTypeTip_Impl {
         Ok(())
     }
 
+    fn apply_config_response(
+        &self,
+        resp: Option<DaemonResponse>,
+        is_code: bool,
+        pic: Option<&ITfContext>,
+    ) {
+        if let Some(DaemonResponse::Config {
+            smart_punctuation,
+            shift_toggle,
+            default_en_in_code,
+        }) = resp
+        {
+            let should_auto_en = {
+                let inner = self.inner.borrow();
+                inner.smart_punctuation.set(smart_punctuation);
+                inner.shift_toggle.set(shift_toggle);
+                inner.default_en_in_code.set(default_en_in_code);
+                default_en_in_code && is_code && !inner.english_mode.get()
+            };
+            if should_auto_en {
+                self.apply_english_mode(true, pic, true, false);
+            }
+        }
+    }
+
     fn apply_daemon_action(
         &self,
         ctx: &ITfContext,
         commit_text: Option<String>,
         preedit: String,
+        preedit_cursor_chars: u32,
     ) {
-        let (cid, comp_rc, pipe_rc, sid) = {
+        let (cid, comp_rc, pipe_rc, sid, attr_atom) = {
             let inner = self.inner.borrow();
             (
                 inner.client_id,
                 inner.composition.clone(),
                 inner.pipe.clone(),
                 inner.session_id,
+                inner.input_attr_atom,
             )
         };
         let comp_sink: Option<ITfCompositionSink> = unsafe { self.cast().ok() };
 
-        let session: ITfEditSession = CommitAndPreeditSession {
-            ctx: ctx.clone(),
+        let session: ITfEditSession = CommitAndPreeditSession::new(
+            ctx.clone(),
             commit_text,
             preedit,
+            preedit_cursor_chars,
+            attr_atom,
             comp_sink,
-            comp_slot: comp_rc,
-            pipe: pipe_rc,
-            session_id: sid,
-        }
+            comp_rc,
+            pipe_rc,
+            sid,
+        )
         .into();
 
         // IMPORTANT: Never combine TF_ES_SYNC with TF_ES_ASYNCDONTCARE (mutually exclusive -> E_INVALIDARG!).
@@ -466,26 +564,27 @@ impl LingTypeTip_Impl {
                 inner.session_id,
                 inner.last_committed_cjk.clone(),
                 inner.last_committed_ascii.clone(),
-                inner.is_password_field,
+                inner.is_password_field.get(),
             )
         };
         if is_pw {
             return;
         }
-        let session: ITfEditSession = ReadSurroundingTextSession {
-            ctx: ctx.clone(),
-            pipe: pipe_rc,
-            session_id: sid,
-            last_committed_cjk: cjk_rc,
-            last_committed_ascii: ascii_rc,
-        }
-        .into();
+        let session: ITfEditSession =
+            ReadSurroundingTextSession::new(ctx.clone(), pipe_rc, sid, cjk_rc, ascii_rc).into();
         let _ = unsafe { ctx.RequestEditSession(cid, &session, TF_ES_ASYNCDONTCARE | TF_ES_READ) };
     }
 
     /// Set Chinese (`false`) vs English passthrough (`true`) mode, updating both TSF compartments,
-    /// clearing any active composition/popup when turning IME off, and refreshing the taskbar `中`/`英` icon.
-    fn apply_english_mode(&self, now_english: bool, pic: Option<&ITfContext>, write_compartments: bool) {
+    /// clearing any active composition/popup when turning IME off, refreshing the taskbar `中`/`英` icon,
+    /// and optionally showing a brief near-caret Acrylic mode HUD!
+    fn apply_english_mode(
+        &self,
+        now_english: bool,
+        pic: Option<&ITfContext>,
+        write_compartments: bool,
+        show_hud: bool,
+    ) {
         let (tm_opt, tid, had_comp, pipe_rc, sid, sinks_rc) = {
             let inner = self.inner.borrow();
             inner.english_mode.set(now_english);
@@ -510,12 +609,25 @@ impl LingTypeTip_Impl {
             // Clear any active preedit composition and dismiss daemon popup immediately.
             if had_comp {
                 if let Some(ctx) = pic {
-                    self.apply_daemon_action(ctx, None, String::new());
+                    self.apply_daemon_action(ctx, None, String::new(), 0);
+                } else if let Some(ref tm) = tm_opt {
+                    if let Ok(dm) = unsafe { tm.GetFocus() } {
+                        if let Ok(ctx) = unsafe { dm.GetTop() } {
+                            self.apply_daemon_action(&ctx, None, String::new(), 0);
+                        }
+                    }
                 }
             }
             let _ = pipe_rc
                 .borrow_mut()
                 .send(&ClientRequest::ResetSession { session_id: sid });
+        }
+
+        if show_hud {
+            let _ = pipe_rc.borrow_mut().send(&ClientRequest::ShowModeHud {
+                session_id: sid,
+                label: if now_english { "英".into() } else { "中".into() },
+            });
         }
 
         // Sync Windows TSF OPENCLOSE + CONVERSION compartments (guarded against OnChange re-entrancy!)
@@ -556,10 +668,10 @@ impl LingTypeTip_Impl {
 
     fn toggle_english_mode(&self, pic: Option<&ITfContext>) {
         let next = !self.inner.borrow().english_mode.get();
-        self.apply_english_mode(next, pic, true);
+        self.apply_english_mode(next, pic, true, true);
     }
 
-    /// Handle a solo `Shift` release (no intervening key, not held >= 450 ms):
+    /// Handle a solo `Shift` release (no intervening key, no mouse click/drag, not held >= 450 ms):
     /// - If currently composing in Chinese mode, commits the raw ASCII preedit first (like
     ///   Microsoft Pinyin / Sogou) so typed English words aren't lost.
     /// - Toggles `中` <-> `英` cleanly while returning `false` so the host app still sees
@@ -568,28 +680,49 @@ impl LingTypeTip_Impl {
         if !is_shift_vk(vk) {
             return;
         }
-        let (armed, down_time, was_composing, was_english, is_pw, pipe_rc, sid) = {
+        let (armed, down_time, down_cursor, shift_enabled, was_composing, was_english, is_pw, pipe_rc, sid) = {
             let mut inner = self.inner.borrow_mut();
             let armed = std::mem::replace(&mut inner.shift_tap_armed, false);
             let down_time = inner.shift_down_time.take();
+            let down_cursor = inner.shift_down_cursor.take();
             (
                 armed,
                 down_time,
+                down_cursor,
+                inner.shift_toggle.get(),
                 inner.is_composing.get(),
                 inner.english_mode.get(),
-                inner.is_password_field,
+                inner.is_password_field.get(),
                 inner.pipe.clone(),
                 inner.session_id,
             )
         };
-        if !armed || is_pw {
+        if !armed || !shift_enabled || is_pw {
             return;
         }
         if down_time.is_some_and(|t| t.elapsed() > Duration::from_millis(450)) {
             return;
         }
+        // Disarm if any mouse button was clicked during Shift (prevents Shift+Click false toggles!).
+        let mouse_clicked = unsafe {
+            (GetAsyncKeyState(0x01) as u16 & 0x8001) != 0
+                || (GetAsyncKeyState(0x02) as u16 & 0x8001) != 0
+                || (GetAsyncKeyState(0x04) as u16 & 0x8001) != 0
+        };
+        if mouse_clicked {
+            return;
+        }
+        if let Some(p0) = down_cursor {
+            let mut p1 = POINT::default();
+            if unsafe { GetCursorPos(&mut p1) }.is_ok()
+                && ((p1.x - p0.x).abs() > 16 || (p1.y - p0.y).abs() > 16)
+            {
+                return;
+            }
+        }
 
-        // If switching from Chinese -> English mid-composition, commit raw buffer via Enter first!
+        // If switching from Chinese -> English mid-composition, commit raw buffer via Enter first
+        // and clear `is_composing` so `apply_english_mode` doesn't schedule a duplicate edit session!
         if !was_english && was_composing {
             if let Some(DaemonResponse::Action {
                 commit_text: Some(raw_commit),
@@ -600,13 +733,14 @@ impl LingTypeTip_Impl {
                 ch: None,
                 modifiers: 0,
             }) {
+                self.inner.borrow().is_composing.set(false);
                 if let Some(ctx) = pic {
-                    self.apply_daemon_action(ctx, Some(raw_commit), String::new());
+                    self.apply_daemon_action(ctx, Some(raw_commit), String::new(), 0);
                 }
             }
         }
 
-        self.apply_english_mode(!was_english, pic, true);
+        self.apply_english_mode(!was_english, pic, true, true);
     }
 
     /// Read live English passthrough state — respects both our local flag (toggled by direct
@@ -626,7 +760,7 @@ impl LingTypeTip_Impl {
                     if let Ok(val) = unsafe { comp.GetValue() } {
                         if let Ok(open_i32) = i32::try_from(&val) {
                             if open_i32 == 0 {
-                                self.apply_english_mode(true, None, false);
+                                self.apply_english_mode(true, None, false, false);
                                 return true;
                             }
                         }
@@ -640,88 +774,94 @@ impl LingTypeTip_Impl {
 
 impl ITfTextInputProcessor_Impl for LingTypeTip_Impl {
     fn Activate(&self, ptim: Option<&ITfThreadMgr>, tid: u32) -> windows::core::Result<()> {
-        self.activate_common(ptim, tid)
+        catch_unwind(AssertUnwindSafe(|| self.activate_common(ptim, tid)))
+            .unwrap_or_else(|_| Err(E_FAIL.into()))
     }
 
     fn Deactivate(&self) -> windows::core::Result<()> {
-        trace_log("Deactivate()");
-        let (tm, tid, cookie, fcookie, oc_cookie, lb_item, click_hwnd, pipe_rc, sid) = {
-            let mut inner = self.inner.borrow_mut();
-            let tm = inner.thread_mgr.take();
-            let tid = inner.client_id;
-            let cookie = inner.thread_mgr_sink_cookie;
-            let fcookie = inner.thread_focus_sink_cookie;
-            let oc_cookie = inner.openclose_sink_cookie;
-            let lb_item = inner.lang_bar_item.take();
-            let click_hwnd = inner.click_hwnd.take();
-            inner.thread_mgr_sink_cookie = TF_INVALID_COOKIE;
-            inner.thread_focus_sink_cookie = TF_INVALID_COOKIE;
-            inner.openclose_sink_cookie = TF_INVALID_COOKIE;
-            inner.is_composing.set(false);
-            inner.in_prediction_mode.set(false);
-            inner.last_committed_cjk.set(false);
-            inner.last_committed_ascii.set(false);
-            inner.shift_tap_armed = false;
-            inner.shift_down_time = None;
-            *inner.composition.borrow_mut() = None;
-            (
-                tm,
-                tid,
-                cookie,
-                fcookie,
-                oc_cookie,
-                lb_item,
-                click_hwnd,
-                inner.pipe.clone(),
-                inner.session_id,
-            )
-        };
-        if let Some(ch) = click_hwnd {
-            unsafe {
-                let _ = DestroyWindow(ch);
+        catch_unwind(AssertUnwindSafe(|| {
+            trace_log("Deactivate()");
+            let (tm, tid, cookie, fcookie, oc_cookie, lb_item, click_hwnd, pipe_rc, sid) = {
+                let mut inner = self.inner.borrow_mut();
+                let tm = inner.thread_mgr.take();
+                let tid = inner.client_id;
+                let cookie = inner.thread_mgr_sink_cookie;
+                let fcookie = inner.thread_focus_sink_cookie;
+                let oc_cookie = inner.openclose_sink_cookie;
+                let lb_item = inner.lang_bar_item.take();
+                let click_hwnd = inner.click_hwnd.take();
+                inner.thread_mgr_sink_cookie = TF_INVALID_COOKIE;
+                inner.thread_focus_sink_cookie = TF_INVALID_COOKIE;
+                inner.openclose_sink_cookie = TF_INVALID_COOKIE;
+                inner.is_composing.set(false);
+                inner.in_prediction_mode.set(false);
+                inner.last_committed_cjk.set(false);
+                inner.last_committed_ascii.set(false);
+                inner.shift_tap_armed = false;
+                inner.shift_down_time = None;
+                inner.shift_down_cursor = None;
+                *inner.composition.borrow_mut() = None;
+                (
+                    tm,
+                    tid,
+                    cookie,
+                    fcookie,
+                    oc_cookie,
+                    lb_item,
+                    click_hwnd,
+                    inner.pipe.clone(),
+                    inner.session_id,
+                )
+            };
+            if let Some(ch) = click_hwnd {
+                unsafe {
+                    let _ = DestroyWindow(ch);
+                }
+                let _ = pipe_rc
+                    .borrow_mut()
+                    .send(&ClientRequest::RegisterCallbackHwnd {
+                        session_id: sid,
+                        hwnd: 0,
+                    });
             }
-            let _ = pipe_rc
-                .borrow_mut()
-                .send(&ClientRequest::RegisterCallbackHwnd {
-                    session_id: sid,
-                    hwnd: 0,
-                });
-        }
-        if let Some(tm) = tm {
-            if let Ok(comp_mgr) = tm.cast::<ITfCompartmentMgr>() {
-                if oc_cookie != TF_INVALID_COOKIE {
-                    if let Ok(comp) =
-                        unsafe { comp_mgr.GetCompartment(&GUID_COMPARTMENT_KEYBOARD_OPENCLOSE) }
-                    {
-                        if let Ok(src) = comp.cast::<ITfSource>() {
-                            let _ = unsafe { src.UnadviseSink(oc_cookie) };
+            if let Some(tm) = tm {
+                if let Ok(comp_mgr) = tm.cast::<ITfCompartmentMgr>() {
+                    if oc_cookie != TF_INVALID_COOKIE {
+                        if let Ok(comp) =
+                            unsafe { comp_mgr.GetCompartment(&GUID_COMPARTMENT_KEYBOARD_OPENCLOSE) }
+                        {
+                            if let Ok(src) = comp.cast::<ITfSource>() {
+                                let _ = unsafe { src.UnadviseSink(oc_cookie) };
+                            }
                         }
                     }
                 }
-            }
-            if let Some(item) = lb_item {
-                if let Ok(lb_mgr) = tm.cast::<ITfLangBarItemMgr>() {
-                    let _ = unsafe { lb_mgr.RemoveItem(&item) };
+                if let Some(item) = lb_item {
+                    if let Ok(lb_mgr) = tm.cast::<ITfLangBarItemMgr>() {
+                        let _ = unsafe { lb_mgr.RemoveItem(&item) };
+                    }
+                }
+                if let Ok(source) = tm.cast::<ITfSource>() {
+                    if cookie != TF_INVALID_COOKIE {
+                        let _ = unsafe { source.UnadviseSink(cookie) };
+                    }
+                    if fcookie != TF_INVALID_COOKIE {
+                        let _ = unsafe { source.UnadviseSink(fcookie) };
+                    }
+                }
+                if let Ok(km) = tm.cast::<ITfKeystrokeMgr>() {
+                    let _ =
+                        unsafe { km.UnpreserveKey(&GUID_PRESERVEDKEY_TOGGLE_EN, &PK_CTRL_SPACE) };
+                    let _ = unsafe { km.UnadviseKeyEventSink(tid) };
                 }
             }
-            if let Ok(source) = tm.cast::<ITfSource>() {
-                if cookie != TF_INVALID_COOKIE {
-                    let _ = unsafe { source.UnadviseSink(cookie) };
-                }
-                if fcookie != TF_INVALID_COOKIE {
-                    let _ = unsafe { source.UnadviseSink(fcookie) };
-                }
-            }
-            if let Ok(km) = tm.cast::<ITfKeystrokeMgr>() {
-                let _ = unsafe { km.UnpreserveKey(&GUID_PRESERVEDKEY_TOGGLE_EN, &PK_CTRL_SPACE) };
-                let _ = unsafe { km.UnadviseKeyEventSink(tid) };
-            }
-        }
-        self.inner.borrow().lang_bar_sinks.borrow_mut().clear();
-        let _ = pipe_rc
-            .borrow_mut()
-            .send(&ClientRequest::ResetSession { session_id: sid });
-        Ok(())
+            self.inner.borrow().lang_bar_sinks.borrow_mut().clear();
+            let _ = pipe_rc
+                .borrow_mut()
+                .send(&ClientRequest::ResetSession { session_id: sid });
+            Ok(())
+        }))
+        .unwrap_or(Ok(()))
     }
 }
 
@@ -732,7 +872,144 @@ impl ITfTextInputProcessorEx_Impl for LingTypeTip_Impl {
         tid: u32,
         _dwflags: u32,
     ) -> windows::core::Result<()> {
-        self.activate_common(ptim, tid)
+        catch_unwind(AssertUnwindSafe(|| self.activate_common(ptim, tid)))
+            .unwrap_or_else(|_| Err(E_FAIL.into()))
+    }
+}
+
+impl ITfDisplayAttributeProvider_Impl for LingTypeTip_Impl {
+    fn EnumDisplayAttributeInfo(&self) -> windows::core::Result<IEnumTfDisplayAttributeInfo> {
+        Ok(YeluEnumDisplayAttributeInfo::new().into())
+    }
+
+    fn GetDisplayAttributeInfo(
+        &self,
+        guid: *const GUID,
+    ) -> windows::core::Result<ITfDisplayAttributeInfo> {
+        if guid.is_null() || unsafe { *guid } != GUID_DISPLAY_ATTR_INPUT {
+            return Err(E_FAIL.into());
+        }
+        Ok(YeluInputDisplayAttributeInfo::new().into())
+    }
+}
+
+#[implement(ITfDisplayAttributeInfo)]
+struct YeluInputDisplayAttributeInfo;
+
+impl YeluInputDisplayAttributeInfo {
+    fn new() -> Self {
+        LIVE_OBJECTS.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for YeluInputDisplayAttributeInfo {
+    fn drop(&mut self) {
+        LIVE_OBJECTS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl ITfDisplayAttributeInfo_Impl for YeluInputDisplayAttributeInfo_Impl {
+    fn GetGUID(&self) -> windows::core::Result<GUID> {
+        Ok(GUID_DISPLAY_ATTR_INPUT)
+    }
+
+    fn GetDescription(&self) -> windows::core::Result<BSTR> {
+        Ok(BSTR::from("Yelu Active Preedit"))
+    }
+
+    fn GetAttributeInfo(&self, pda: *mut TF_DISPLAYATTRIBUTE) -> windows::core::Result<()> {
+        if pda.is_null() {
+            return Err(E_FAIL.into());
+        }
+        let none_col = TF_DA_COLOR {
+            r#type: TF_CT_NONE,
+            Anonymous: TF_DA_COLOR_0 { nIndex: 0 },
+        };
+        unsafe {
+            *pda = TF_DISPLAYATTRIBUTE {
+                crText: none_col,
+                crBk: none_col,
+                lsStyle: TF_LS_DOT,
+                fBoldLine: BOOL(0),
+                crLine: none_col,
+                bAttr: TF_ATTR_INPUT,
+            };
+        }
+        Ok(())
+    }
+
+    fn SetAttributeInfo(&self, _pda: *const TF_DISPLAYATTRIBUTE) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn Reset(&self) -> windows::core::Result<()> {
+        Ok(())
+    }
+}
+
+#[implement(IEnumTfDisplayAttributeInfo)]
+struct YeluEnumDisplayAttributeInfo {
+    index: Cell<u32>,
+}
+
+impl YeluEnumDisplayAttributeInfo {
+    fn new() -> Self {
+        LIVE_OBJECTS.fetch_add(1, Ordering::AcqRel);
+        Self {
+            index: Cell::new(0),
+        }
+    }
+}
+
+impl Drop for YeluEnumDisplayAttributeInfo {
+    fn drop(&mut self) {
+        LIVE_OBJECTS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl IEnumTfDisplayAttributeInfo_Impl for YeluEnumDisplayAttributeInfo_Impl {
+    fn Clone(&self) -> windows::core::Result<IEnumTfDisplayAttributeInfo> {
+        let cloned = YeluEnumDisplayAttributeInfo::new();
+        cloned.index.set(self.index.get());
+        Ok(cloned.into())
+    }
+
+    fn Next(
+        &self,
+        ulcount: u32,
+        rginfo: *mut Option<ITfDisplayAttributeInfo>,
+        pcfetched: *mut u32,
+    ) -> windows::core::Result<()> {
+        let mut fetched = 0u32;
+        if ulcount > 0 && self.index.get() == 0 && !rginfo.is_null() {
+            unsafe {
+                *rginfo = Some(YeluInputDisplayAttributeInfo::new().into());
+            }
+            self.index.set(1);
+            fetched = 1;
+        }
+        if !pcfetched.is_null() {
+            unsafe {
+                *pcfetched = fetched;
+            }
+        }
+        if fetched == ulcount {
+            Ok(())
+        } else {
+            Err(S_FALSE.into())
+        }
+    }
+
+    fn Reset(&self) -> windows::core::Result<()> {
+        self.index.set(0);
+        Ok(())
+    }
+
+    fn Skip(&self, ulcount: u32) -> windows::core::Result<()> {
+        let next = self.index.get().saturating_add(ulcount).min(1);
+        self.index.set(next);
+        Ok(())
     }
 }
 
@@ -750,42 +1027,49 @@ impl ITfThreadMgrEventSink_Impl for LingTypeTip_Impl {
         pdimfocus: Option<&ITfDocumentMgr>,
         _pdimprevfocus: Option<&ITfDocumentMgr>,
     ) -> windows::core::Result<()> {
-        let proc_name = current_process_exe_name();
-        let tm_opt = self.inner.borrow().thread_mgr.clone();
-        let is_pw = is_password_or_disabled_context(None, pdimfocus, tm_opt.as_ref());
-        let is_code = is_code_process(&proc_name);
-        let (pipe_rc, sid, click_hwnd) = {
-            let mut inner = self.inner.borrow_mut();
-            inner.is_password_field = is_pw;
-            inner.is_code_app = is_code;
-            inner.is_composing.set(false);
-            inner.in_prediction_mode.set(false);
-            inner.last_committed_cjk.set(false);
-            inner.last_committed_ascii.set(false);
-            inner.shift_tap_armed = false;
-            inner.shift_down_time = None;
-            *inner.composition.borrow_mut() = None;
-            (inner.pipe.clone(), inner.session_id, inner.click_hwnd)
-        };
-        let _ = pipe_rc.borrow_mut().send(&ClientRequest::FocusChanged {
-            session_id: sid,
-            process_name: proc_name,
-            is_password_field: is_pw,
-        });
-        if let Some(ch) = click_hwnd {
-            let _ = pipe_rc
-                .borrow_mut()
-                .send(&ClientRequest::RegisterCallbackHwnd {
-                    session_id: sid,
-                    hwnd: ch.0 as usize as u64,
-                });
-        }
-        if !is_pw {
-            if let Some(ctx) = pdimfocus.and_then(|dm| unsafe { dm.GetTop() }.ok()) {
-                self.request_surrounding_text(&ctx);
+        catch_unwind(AssertUnwindSafe(|| {
+            let proc_name = current_process_exe_name();
+            let tm_opt = self.inner.borrow().thread_mgr.clone();
+            let is_pw = is_password_or_disabled_context(None, pdimfocus, tm_opt.as_ref());
+            let is_code = is_code_process(&proc_name);
+            let (pipe_rc, sid, click_hwnd) = {
+                let mut inner = self.inner.borrow_mut();
+                inner.is_password_field.set(is_pw);
+                inner.is_code_app = is_code;
+                inner.is_composing.set(false);
+                inner.in_prediction_mode.set(false);
+                inner.last_committed_cjk.set(false);
+                inner.last_committed_ascii.set(false);
+                inner.shift_tap_armed = false;
+                inner.shift_down_time = None;
+                inner.shift_down_cursor = None;
+                inner.pending_surrounding_refresh = false;
+                *inner.composition.borrow_mut() = None;
+                (inner.pipe.clone(), inner.session_id, inner.click_hwnd)
+            };
+            let focus_resp = pipe_rc.borrow_mut().send(&ClientRequest::FocusChanged {
+                session_id: sid,
+                process_name: proc_name,
+                is_password_field: is_pw,
+            });
+            let top_ctx = pdimfocus.and_then(|dm| unsafe { dm.GetTop() }.ok());
+            self.apply_config_response(focus_resp, is_code, top_ctx.as_ref());
+            if let Some(ch) = click_hwnd {
+                let _ = pipe_rc
+                    .borrow_mut()
+                    .send(&ClientRequest::RegisterCallbackHwnd {
+                        session_id: sid,
+                        hwnd: ch.0 as usize as u64,
+                    });
             }
-        }
-        Ok(())
+            if !is_pw {
+                if let Some(ctx) = top_ctx {
+                    self.request_surrounding_text(&ctx);
+                }
+            }
+            Ok(())
+        }))
+        .unwrap_or(Ok(()))
     }
 
     fn OnPushContext(&self, _pic: Option<&ITfContext>) -> windows::core::Result<()> {
@@ -799,43 +1083,53 @@ impl ITfThreadMgrEventSink_Impl for LingTypeTip_Impl {
 
 impl ITfThreadFocusSink_Impl for LingTypeTip_Impl {
     fn OnSetThreadFocus(&self) -> windows::core::Result<()> {
-        let proc_name = current_process_exe_name();
-        let tm_opt = self.inner.borrow().thread_mgr.clone();
-        let is_pw = is_password_or_disabled_context(None, None, tm_opt.as_ref());
-        let (pipe_rc, sid, click_hwnd) = {
-            let mut inner = self.inner.borrow_mut();
-            inner.is_password_field = is_pw;
-            (inner.pipe.clone(), inner.session_id, inner.click_hwnd)
-        };
-        let _ = pipe_rc.borrow_mut().send(&ClientRequest::FocusChanged {
-            session_id: sid,
-            process_name: proc_name,
-            is_password_field: is_pw,
-        });
-        if let Some(ch) = click_hwnd {
-            let _ = pipe_rc
-                .borrow_mut()
-                .send(&ClientRequest::RegisterCallbackHwnd {
-                    session_id: sid,
-                    hwnd: ch.0 as usize as u64,
-                });
-        }
-        Ok(())
+        catch_unwind(AssertUnwindSafe(|| {
+            let proc_name = current_process_exe_name();
+            let tm_opt = self.inner.borrow().thread_mgr.clone();
+            let is_pw = is_password_or_disabled_context(None, None, tm_opt.as_ref());
+            let is_code = is_code_process(&proc_name);
+            let (pipe_rc, sid, click_hwnd) = {
+                let mut inner = self.inner.borrow_mut();
+                inner.is_password_field.set(is_pw);
+                inner.is_code_app = is_code;
+                (inner.pipe.clone(), inner.session_id, inner.click_hwnd)
+            };
+            let resp = pipe_rc.borrow_mut().send(&ClientRequest::FocusChanged {
+                session_id: sid,
+                process_name: proc_name,
+                is_password_field: is_pw,
+            });
+            self.apply_config_response(resp, is_code, None);
+            if let Some(ch) = click_hwnd {
+                let _ = pipe_rc
+                    .borrow_mut()
+                    .send(&ClientRequest::RegisterCallbackHwnd {
+                        session_id: sid,
+                        hwnd: ch.0 as usize as u64,
+                    });
+            }
+            Ok(())
+        }))
+        .unwrap_or(Ok(()))
     }
 
     fn OnKillThreadFocus(&self) -> windows::core::Result<()> {
-        let (pipe_rc, sid) = {
-            let mut inner = self.inner.borrow_mut();
-            inner.is_composing.set(false);
-            inner.in_prediction_mode.set(false);
-            inner.shift_tap_armed = false;
-            inner.shift_down_time = None;
-            (inner.pipe.clone(), inner.session_id)
-        };
-        let _ = pipe_rc
-            .borrow_mut()
-            .send(&ClientRequest::ResetSession { session_id: sid });
-        Ok(())
+        catch_unwind(AssertUnwindSafe(|| {
+            let (pipe_rc, sid) = {
+                let mut inner = self.inner.borrow_mut();
+                inner.is_composing.set(false);
+                inner.in_prediction_mode.set(false);
+                inner.shift_tap_armed = false;
+                inner.shift_down_time = None;
+                inner.shift_down_cursor = None;
+                (inner.pipe.clone(), inner.session_id)
+            };
+            let _ = pipe_rc
+                .borrow_mut()
+                .send(&ClientRequest::ResetSession { session_id: sid });
+            Ok(())
+        }))
+        .unwrap_or(Ok(()))
     }
 }
 
@@ -853,85 +1147,126 @@ impl ITfKeyEventSink_Impl for LingTypeTip_Impl {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> windows::core::Result<BOOL> {
-        let vk = (wparam.0 & 0xFFFF) as u16;
-        let (modifiers, win_down) = current_modifiers();
+        catch_unwind(AssertUnwindSafe(|| {
+            let vk = (wparam.0 & 0xFFFF) as u16;
+            let (modifiers, win_down) = current_modifiers();
 
-        // Track solo Shift tap (`Shift` down -> no other key -> `Shift` up) for quick 中/英 toggle!
-        if is_shift_vk(vk) {
-            let is_repeat = ((lparam.0 >> 30) & 1) != 0;
-            let other_mods = (modifiers & 1) != 0 || (modifiers & 4) != 0 || win_down;
-            let mut inner = self.inner.borrow_mut();
-            if is_repeat || other_mods {
-                inner.shift_tap_armed = false;
-            } else if !inner.shift_tap_armed {
-                inner.shift_tap_armed = true;
-                inner.shift_down_time = Some(Instant::now());
+            // Track solo Shift tap (`Shift` down -> no other key/mouse -> `Shift` up) for quick 中/英 toggle!
+            if is_shift_vk(vk) {
+                let is_repeat = ((lparam.0 >> 30) & 1) != 0;
+                let other_mods = (modifiers & 1) != 0 || (modifiers & 4) != 0 || win_down;
+                let mut inner = self.inner.borrow_mut();
+                if is_repeat || other_mods || !inner.shift_toggle.get() {
+                    inner.shift_tap_armed = false;
+                } else if !inner.shift_tap_armed {
+                    inner.shift_tap_armed = true;
+                    inner.shift_down_time = Some(Instant::now());
+                    // Reset GetAsyncKeyState LSB latch for mouse buttons at Shift-down time!
+                    unsafe {
+                        let _ = GetAsyncKeyState(0x01);
+                        let _ = GetAsyncKeyState(0x02);
+                        let _ = GetAsyncKeyState(0x04);
+                    }
+                    let mut pt = POINT::default();
+                    inner.shift_down_cursor = if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+                        Some(pt)
+                    } else {
+                        None
+                    };
+                }
+                return Ok(BOOL(0));
             }
-            return Ok(BOOL(0));
-        }
-        // Any other key pressed while Shift is held immediately disarms solo-Shift tap!
-        if self.inner.borrow().shift_tap_armed {
-            self.inner.borrow_mut().shift_tap_armed = false;
-        }
-        // Never intercept bare modifier keys (Ctrl, Alt, Win)
-        if matches!(vk, 0x11 | 0x12 | 0x5B | 0x5C | 0xA2..=0xA5) {
-            return Ok(BOOL(0));
-        }
-
-        // Security guard: never intercept keystrokes in password fields or TSF-disabled contexts!
-        let is_pw = is_password_or_disabled_context(pic, None, None);
-        if is_pw {
-            self.inner.borrow_mut().is_password_field = true;
-            return Ok(BOOL(0));
-        } else if self.inner.borrow().is_password_field {
-            self.inner.borrow_mut().is_password_field = false;
-        }
-
-        let ch = vk_to_char(vk, lparam);
-        let english_mode = self.effective_english_mode();
-        let (is_composing, in_pred, last_cjk, last_ascii, is_code, pipe_rc, sid) = {
-            let inner = self.inner.borrow();
-            (
-                inner.is_composing.get(),
-                inner.in_prediction_mode.get(),
-                inner.last_committed_cjk.get(),
-                inner.last_committed_ascii.get(),
-                inner.is_code_app,
-                inner.pipe.clone(),
-                inner.session_id,
-            )
-        };
-
-        // When user moves the caret in idle state (arrows/Home/End/PgUp/PgDn), refresh surrounding text!
-        if !is_composing && !english_mode && matches!(vk, 0x21..=0x28) {
-            if let Some(ctx) = pic {
-                self.request_surrounding_text(ctx);
+            // Any other key pressed while Shift is held immediately disarms solo-Shift tap!
+            if self.inner.borrow().shift_tap_armed {
+                self.inner.borrow_mut().shift_tap_armed = false;
             }
-        }
+            // Never intercept bare modifier keys (Ctrl, Alt, Win)
+            if matches!(vk, 0x11 | 0x12 | 0x5B | 0x5C | 0xA2..=0xA5) {
+                return Ok(BOOL(0));
+            }
 
-        let eat = should_eat_key_ctx(
-            vk,
-            ch,
-            modifiers,
-            win_down,
-            english_mode,
-            is_composing,
-            in_pred,
-            last_cjk,
-            last_ascii,
-            is_code,
-        );
+            // Security guard: never intercept keystrokes in password fields or TSF-disabled contexts!
+            let is_pw = is_password_or_disabled_context(pic, None, None);
+            if is_pw {
+                let (had_state, pipe_rc, sid) = {
+                    let inner = self.inner.borrow();
+                    inner.is_password_field.set(true);
+                    let had = inner.is_composing.get()
+                        || inner.in_prediction_mode.get()
+                        || inner.composition.borrow().is_some();
+                    inner.is_composing.set(false);
+                    inner.in_prediction_mode.set(false);
+                    (had, inner.pipe.clone(), inner.session_id)
+                };
+                if had_state {
+                    if let Some(ctx) = pic {
+                        self.apply_daemon_action(ctx, None, String::new(), 0);
+                    }
+                    let _ = pipe_rc
+                        .borrow_mut()
+                        .send(&ClientRequest::ResetSession { session_id: sid });
+                }
+                return Ok(BOOL(0));
+            } else if self.inner.borrow().is_password_field.get() {
+                self.inner.borrow().is_password_field.set(false);
+            }
 
-        // If user is in Proactive Prediction Mode and hits a non-eaten key (Space, Enter,
-        // Backspace, arrows, etc.), immediately dismiss the prediction bar without eating the key!
-        if !eat && !english_mode && !is_composing && in_pred {
-            self.inner.borrow().in_prediction_mode.set(false);
-            let _ = pipe_rc
-                .borrow_mut()
-                .send(&ClientRequest::ResetSession { session_id: sid });
-        }
+            let ch = vk_to_char(vk, lparam);
+            let english_mode = self.effective_english_mode();
+            let (is_composing, in_pred, last_cjk, last_ascii, is_code, smart_punct, pipe_rc, sid) = {
+                let inner = self.inner.borrow();
+                (
+                    inner.is_composing.get(),
+                    inner.in_prediction_mode.get(),
+                    inner.last_committed_cjk.get(),
+                    inner.last_committed_ascii.get(),
+                    inner.is_code_app,
+                    inner.smart_punctuation.get(),
+                    inner.pipe.clone(),
+                    inner.session_id,
+                )
+            };
 
-        Ok(BOOL(i32::from(eat)))
+            // Schedule surrounding-text refresh on KeyUp (AFTER host app moves caret!) when user
+            // navigates with arrows/Home/End/PgUp/PgDn in idle state.
+            if !is_composing && !english_mode && matches!(vk, 0x21..=0x28) {
+                self.inner.borrow_mut().pending_surrounding_refresh = true;
+            }
+
+            // Track idle digits `0..=9` so decimals/times right after Chinese (`价格3.14`, `10:30`)
+            // immediately clear `last_committed_cjk` and stay ASCII!
+            if !is_composing && !english_mode && (modifiers & 5) == 0 && (0x30..=0x39).contains(&vk) && !in_pred {
+                let inner = self.inner.borrow();
+                inner.last_committed_cjk.set(false);
+                inner.last_committed_ascii.set(true);
+            }
+
+            let eat = should_eat_key_full(
+                vk,
+                ch,
+                modifiers,
+                win_down,
+                english_mode,
+                is_composing,
+                in_pred,
+                last_cjk,
+                last_ascii,
+                is_code,
+                smart_punct,
+            );
+
+            // If user is in Proactive Prediction Mode and hits a non-eaten key (Space, Enter,
+            // Backspace, arrows, etc.), immediately dismiss the prediction bar without eating the key!
+            if !eat && !english_mode && !is_composing && in_pred {
+                self.inner.borrow().in_prediction_mode.set(false);
+                let _ = pipe_rc
+                    .borrow_mut()
+                    .send(&ClientRequest::ResetSession { session_id: sid });
+            }
+
+            Ok(BOOL(i32::from(eat)))
+        }))
+        .unwrap_or(Ok(BOOL(0)))
     }
 
     fn OnTestKeyUp(
@@ -940,9 +1275,23 @@ impl ITfKeyEventSink_Impl for LingTypeTip_Impl {
         wparam: WPARAM,
         _lparam: LPARAM,
     ) -> windows::core::Result<BOOL> {
-        let vk = (wparam.0 & 0xFFFF) as u16;
-        self.try_handle_shift_tap_up(pic, vk);
-        Ok(BOOL(0))
+        catch_unwind(AssertUnwindSafe(|| {
+            let vk = (wparam.0 & 0xFFFF) as u16;
+            self.try_handle_shift_tap_up(pic, vk);
+            if matches!(vk, 0x21..=0x28) {
+                let pending = {
+                    let mut inner = self.inner.borrow_mut();
+                    std::mem::replace(&mut inner.pending_surrounding_refresh, false)
+                };
+                if pending {
+                    if let Some(ctx) = pic {
+                        self.request_surrounding_text(ctx);
+                    }
+                }
+            }
+            Ok(BOOL(0))
+        }))
+        .unwrap_or(Ok(BOOL(0)))
     }
 
     fn OnKeyDown(
@@ -951,90 +1300,122 @@ impl ITfKeyEventSink_Impl for LingTypeTip_Impl {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> windows::core::Result<BOOL> {
-        let vk = (wparam.0 & 0xFFFF) as u16;
-        if is_shift_vk(vk) {
-            return Ok(BOOL(0));
-        }
-        if self.inner.borrow().shift_tap_armed {
-            self.inner.borrow_mut().shift_tap_armed = false;
-        }
-        if matches!(vk, 0x11 | 0x12 | 0x5B | 0x5C | 0xA2..=0xA5) {
-            return Ok(BOOL(0));
-        }
-
-        let (modifiers, win_down) = current_modifiers();
-        if win_down || (modifiers & 4) != 0 {
-            return Ok(BOOL(0));
-        }
-
-        // Ctrl+Space toggles Chinese IME <-> English full passthrough while staying selected!
-        if vk == 0x20 && modifiers == 1 {
-            self.toggle_english_mode(pic);
-            return Ok(BOOL(1));
-        }
-
-        // In English passthrough mode or password/disabled fields, pass EVERY key untouched!
-        if self.effective_english_mode() || is_password_or_disabled_context(pic, None, None) {
-            return Ok(BOOL(0));
-        }
-
-        let ch = vk_to_char(vk, lparam);
-
-        let (pipe_rc, sid) = {
-            let inner = self.inner.borrow();
-            (inner.pipe.clone(), inner.session_id)
-        };
-
-        let resp = pipe_rc.borrow_mut().send(&ClientRequest::KeyEvent {
-            session_id: sid,
-            vk_code: vk,
-            ch,
-            modifiers,
-        });
-
-        let Some(DaemonResponse::Action {
-            consumed,
-            commit_text,
-            preedit,
-            prediction_mode,
-            ..
-        }) = resp
-        else {
-            // Daemon unreachable: never drop keys — reset local state and pass through cleanly!
-            let inner = self.inner.borrow();
-            inner.is_composing.set(false);
-            inner.in_prediction_mode.set(false);
-            return Ok(BOOL(0));
-        };
-
-        {
-            let inner = self.inner.borrow();
-            inner.is_composing.set(!preedit.is_empty());
-            inner.in_prediction_mode.set(prediction_mode);
-            if let Some(ref committed) = commit_text {
-                if let Some(last_ch) = committed.chars().last() {
-                    inner.last_committed_cjk.set(is_cjk_or_zh_punct(last_ch));
-                    inner.last_committed_ascii.set(last_ch.is_ascii_alphanumeric());
-                }
-            } else if !consumed && matches!(vk, 0x0D | 0x08 | 0x20) {
-                inner.last_committed_cjk.set(false);
-                inner.last_committed_ascii.set(false);
+        catch_unwind(AssertUnwindSafe(|| {
+            let vk = (wparam.0 & 0xFFFF) as u16;
+            if is_shift_vk(vk) {
+                return Ok(BOOL(0));
             }
-        }
+            if self.inner.borrow().shift_tap_armed {
+                self.inner.borrow_mut().shift_tap_armed = false;
+            }
+            if matches!(vk, 0x11 | 0x12 | 0x5B | 0x5C | 0xA2..=0xA5) {
+                return Ok(BOOL(0));
+            }
 
-        if consumed {
-            trace_log(&format!(
-                "OnKeyDown vk=0x{vk:02X} ch={ch:?} -> consumed commit={commit_text:?} preedit=`{preedit}`"
-            ));
-            if let Some(ctx) = pic {
-                if commit_text.is_some() || !preedit.is_empty() || self.inner.borrow().composition.borrow().is_some() {
-                    self.apply_daemon_action(ctx, commit_text, preedit);
+            let (modifiers, win_down) = current_modifiers();
+            if win_down || (modifiers & 4) != 0 {
+                return Ok(BOOL(0));
+            }
+
+            // Ctrl+Space toggles Chinese IME <-> English full passthrough while staying selected!
+            if vk == 0x20 && modifiers == 1 {
+                self.toggle_english_mode(pic);
+                return Ok(BOOL(1));
+            }
+
+            // In English passthrough mode or password/disabled fields, pass EVERY key untouched!
+            if self.effective_english_mode() || is_password_or_disabled_context(pic, None, None) {
+                return Ok(BOOL(0));
+            }
+
+            // Ctrl+. (`VK_OEM_PERIOD = 0xBE`) toggles Smart Chinese Punctuation (`。` <-> `.`) live!
+            if vk == 0xBE && modifiers == 1 {
+                let (pipe_rc, sid) = {
+                    let inner = self.inner.borrow();
+                    (inner.pipe.clone(), inner.session_id)
+                };
+                let resp = pipe_rc
+                    .borrow_mut()
+                    .send(&ClientRequest::ToggleSmartPunct { session_id: sid });
+                if let Some(DaemonResponse::Config {
+                    smart_punctuation,
+                    shift_toggle,
+                    default_en_in_code,
+                }) = resp
+                {
+                    let inner = self.inner.borrow();
+                    inner.smart_punctuation.set(smart_punctuation);
+                    inner.shift_toggle.set(shift_toggle);
+                    inner.default_en_in_code.set(default_en_in_code);
+                }
+                return Ok(BOOL(1));
+            }
+
+            let ch = vk_to_char(vk, lparam);
+
+            let (pipe_rc, sid) = {
+                let inner = self.inner.borrow();
+                (inner.pipe.clone(), inner.session_id)
+            };
+
+            let resp = pipe_rc.borrow_mut().send(&ClientRequest::KeyEvent {
+                session_id: sid,
+                vk_code: vk,
+                ch,
+                modifiers,
+            });
+
+            let Some(DaemonResponse::Action {
+                consumed,
+                commit_text,
+                preedit,
+                preedit_cursor_chars,
+                prediction_mode,
+                smart_punctuation,
+                ..
+            }) = resp
+            else {
+                // Daemon unreachable: never drop keys — reset local state and pass through cleanly!
+                let inner = self.inner.borrow();
+                inner.is_composing.set(false);
+                inner.in_prediction_mode.set(false);
+                return Ok(BOOL(0));
+            };
+
+            {
+                let inner = self.inner.borrow();
+                inner.is_composing.set(!preedit.is_empty());
+                inner.in_prediction_mode.set(prediction_mode);
+                inner.smart_punctuation.set(smart_punctuation);
+                if let Some(ref committed) = commit_text {
+                    if let Some(last_ch) = committed.chars().last() {
+                        inner.last_committed_cjk.set(is_cjk_or_zh_punct(last_ch));
+                        inner.last_committed_ascii.set(last_ch.is_ascii_alphanumeric());
+                    }
+                } else if !consumed && matches!(vk, 0x0D | 0x08 | 0x20) {
+                    inner.last_committed_cjk.set(false);
+                    inner.last_committed_ascii.set(false);
                 }
             }
-            return Ok(BOOL(1));
-        }
 
-        Ok(BOOL(0))
+            if consumed {
+                trace_log(&format!(
+                    "OnKeyDown vk=0x{vk:02X} ch={ch:?} -> consumed commit={commit_text:?} preedit=`{preedit}`"
+                ));
+                if let Some(ctx) = pic {
+                    if commit_text.is_some()
+                        || !preedit.is_empty()
+                        || self.inner.borrow().composition.borrow().is_some()
+                    {
+                        self.apply_daemon_action(ctx, commit_text, preedit, preedit_cursor_chars);
+                    }
+                }
+                return Ok(BOOL(1));
+            }
+
+            Ok(BOOL(0))
+        }))
+        .unwrap_or(Ok(BOOL(0)))
     }
 
     fn OnKeyUp(
@@ -1043,9 +1424,12 @@ impl ITfKeyEventSink_Impl for LingTypeTip_Impl {
         wparam: WPARAM,
         _lparam: LPARAM,
     ) -> windows::core::Result<BOOL> {
-        let vk = (wparam.0 & 0xFFFF) as u16;
-        self.try_handle_shift_tap_up(pic, vk);
-        Ok(BOOL(0))
+        catch_unwind(AssertUnwindSafe(|| {
+            let vk = (wparam.0 & 0xFFFF) as u16;
+            self.try_handle_shift_tap_up(pic, vk);
+            Ok(BOOL(0))
+        }))
+        .unwrap_or(Ok(BOOL(0)))
     }
 
     fn OnPreservedKey(
@@ -1053,11 +1437,14 @@ impl ITfKeyEventSink_Impl for LingTypeTip_Impl {
         pic: Option<&ITfContext>,
         rguid: *const GUID,
     ) -> windows::core::Result<BOOL> {
-        if !rguid.is_null() && unsafe { *rguid } == GUID_PRESERVEDKEY_TOGGLE_EN {
-            self.toggle_english_mode(pic);
-            return Ok(BOOL(1));
-        }
-        Ok(BOOL(0))
+        catch_unwind(AssertUnwindSafe(|| {
+            if !rguid.is_null() && unsafe { *rguid } == GUID_PRESERVEDKEY_TOGGLE_EN {
+                self.toggle_english_mode(pic);
+                return Ok(BOOL(1));
+            }
+            Ok(BOOL(0))
+        }))
+        .unwrap_or(Ok(BOOL(0)))
     }
 }
 
@@ -1067,17 +1454,23 @@ impl ITfCompositionSink_Impl for LingTypeTip_Impl {
         _ecwrite: u32,
         _pcomposition: Option<&ITfComposition>,
     ) -> windows::core::Result<()> {
-        let (pipe_rc, sid) = {
-            let inner = self.inner.borrow();
-            inner.is_composing.set(false);
-            inner.in_prediction_mode.set(false);
-            *inner.composition.borrow_mut() = None;
-            (inner.pipe.clone(), inner.session_id)
-        };
-        let _ = pipe_rc
-            .borrow_mut()
-            .send(&ClientRequest::ResetSession { session_id: sid });
-        Ok(())
+        catch_unwind(AssertUnwindSafe(|| {
+            let (pipe_rc, sid) = {
+                let inner = self.inner.borrow();
+                inner.is_composing.set(false);
+                inner.in_prediction_mode.set(false);
+                // Safe against re-entrancy: never panic even if called while comp_slot is borrowed!
+                if let Ok(mut slot) = inner.composition.try_borrow_mut() {
+                    *slot = None;
+                }
+                (inner.pipe.clone(), inner.session_id)
+            };
+            let _ = pipe_rc
+                .borrow_mut()
+                .send(&ClientRequest::ResetSession { session_id: sid });
+            Ok(())
+        }))
+        .unwrap_or(Ok(()))
     }
 }
 
@@ -1086,29 +1479,45 @@ impl ITfCompositionSink_Impl for LingTypeTip_Impl {
 /// multi-interface thunk issues.
 #[implement(ITfCompartmentEventSink)]
 struct CompartmentSink {
+    thread_mgr: ITfThreadMgr,
+    client_id: u32,
     comp: ITfCompartment,
     english_mode: Rc<Cell<bool>>,
     updating_compartment: Rc<Cell<bool>>,
     lang_bar_sinks: Rc<RefCell<Vec<(u32, ITfLangBarItemSink)>>>,
+    composition: Rc<RefCell<Option<ITfComposition>>>,
+    is_composing: Rc<Cell<bool>>,
+    in_prediction_mode: Rc<Cell<bool>>,
     pipe: Rc<RefCell<PipeClient>>,
     session_id: u64,
 }
 
 impl CompartmentSink {
+    #[allow(clippy::too_many_arguments)]
     fn new(
+        thread_mgr: ITfThreadMgr,
+        client_id: u32,
         comp: ITfCompartment,
         english_mode: Rc<Cell<bool>>,
         updating_compartment: Rc<Cell<bool>>,
         lang_bar_sinks: Rc<RefCell<Vec<(u32, ITfLangBarItemSink)>>>,
+        composition: Rc<RefCell<Option<ITfComposition>>>,
+        is_composing: Rc<Cell<bool>>,
+        in_prediction_mode: Rc<Cell<bool>>,
         pipe: Rc<RefCell<PipeClient>>,
         session_id: u64,
     ) -> Self {
         LIVE_OBJECTS.fetch_add(1, Ordering::AcqRel);
         Self {
+            thread_mgr,
+            client_id,
             comp,
             english_mode,
             updating_compartment,
             lang_bar_sinks,
+            composition,
+            is_composing,
+            in_prediction_mode,
             pipe,
             session_id,
         }
@@ -1123,28 +1532,81 @@ impl Drop for CompartmentSink {
 
 impl ITfCompartmentEventSink_Impl for CompartmentSink_Impl {
     fn OnChange(&self, _rguid: *const GUID) -> windows::core::Result<()> {
-        if self.updating_compartment.get() {
-            return Ok(());
-        }
-        if let Ok(val) = unsafe { self.comp.GetValue() } {
-            if let Ok(v) = i32::try_from(&val) {
-                let now_en = v == 0;
-                if now_en != self.english_mode.get() {
-                    self.english_mode.set(now_en);
-                    if now_en {
-                        let _ = self.pipe.borrow_mut().send(&ClientRequest::ResetSession {
+        catch_unwind(AssertUnwindSafe(|| {
+            if self.updating_compartment.get() {
+                return Ok(());
+            }
+            if let Ok(val) = unsafe { self.comp.GetValue() } {
+                if let Ok(v) = i32::try_from(&val) {
+                    let now_en = v == 0;
+                    if now_en != self.english_mode.get() {
+                        self.english_mode.set(now_en);
+                        if now_en {
+                            clear_active_composition(
+                                &self.thread_mgr,
+                                self.client_id,
+                                &self.composition,
+                                &self.is_composing,
+                                &self.in_prediction_mode,
+                                &self.pipe,
+                                self.session_id,
+                            );
+                        }
+                        let _ = self.pipe.borrow_mut().send(&ClientRequest::ShowModeHud {
                             session_id: self.session_id,
+                            label: if now_en { "英".into() } else { "中".into() },
                         });
+                        notify_lang_bar_sinks(&self.lang_bar_sinks);
+                        trace_log(&format!(
+                            "Compartment OPENCLOSE changed -> val={v} (english_mode={now_en})"
+                        ));
                     }
-                    notify_lang_bar_sinks(&self.lang_bar_sinks);
-                    trace_log(&format!(
-                        "Compartment OPENCLOSE changed -> val={v} (english_mode={now_en})"
-                    ));
                 }
             }
-        }
-        Ok(())
+            Ok(())
+        }))
+        .unwrap_or(Ok(()))
     }
+}
+
+/// Cleanly end any active `ITfComposition` and reset the daemon session when switching to English
+/// via taskbar click or Windows CTF compartment toggle so preedit text is never orphaned!
+fn clear_active_composition(
+    tm: &ITfThreadMgr,
+    client_id: u32,
+    comp_slot: &Rc<RefCell<Option<ITfComposition>>>,
+    is_composing: &Rc<Cell<bool>>,
+    in_prediction_mode: &Rc<Cell<bool>>,
+    pipe: &Rc<RefCell<PipeClient>>,
+    session_id: u64,
+) {
+    let had_comp = is_composing.get() || comp_slot.borrow().is_some();
+    is_composing.set(false);
+    in_prediction_mode.set(false);
+    if had_comp {
+        if let Ok(dm) = unsafe { tm.GetFocus() } {
+            if let Ok(ctx) = unsafe { dm.GetTop() } {
+                let session: ITfEditSession = CommitAndPreeditSession::new(
+                    ctx.clone(),
+                    None,
+                    String::new(),
+                    0,
+                    0,
+                    None,
+                    comp_slot.clone(),
+                    pipe.clone(),
+                    session_id,
+                )
+                .into();
+                let _ = unsafe {
+                    ctx.RequestEditSession(client_id, &session, TF_ES_ASYNCDONTCARE | TF_ES_READWRITE)
+                };
+            }
+        }
+    }
+    let _ = pipe
+        .borrow_mut()
+        .send(&ClientRequest::ResetSession { session_id });
 }
 
 fn is_shift_vk(vk: u16) -> bool {
@@ -1211,6 +1673,35 @@ fn should_eat_key_ctx(
     last_committed_ascii: bool,
     is_code_app: bool,
 ) -> bool {
+    should_eat_key_full(
+        vk,
+        ch,
+        modifiers,
+        win_down,
+        english_mode,
+        is_composing,
+        in_prediction_mode,
+        last_committed_cjk,
+        last_committed_ascii,
+        is_code_app,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn should_eat_key_full(
+    vk: u16,
+    ch: Option<char>,
+    modifiers: u8,
+    win_down: bool,
+    english_mode: bool,
+    is_composing: bool,
+    in_prediction_mode: bool,
+    last_committed_cjk: bool,
+    last_committed_ascii: bool,
+    is_code_app: bool,
+    smart_punctuation: bool,
+) -> bool {
     let ctrl = (modifiers & 1) != 0;
     let shift = (modifiers & 2) != 0;
     let alt = (modifiers & 4) != 0;
@@ -1230,12 +1721,20 @@ fn should_eat_key_ctx(
     }
 
     if ctrl {
+        // Ctrl+. toggles Smart Chinese Punctuation live!
+        if !shift && vk == 0xBE {
+            return true;
+        }
         // Ctrl+Shift+P toggles Proactive Chinese Auto-Prediction
         if shift && vk == 0x50 {
             return true;
         }
         // Ctrl+Delete bans top candidate while composing or predicting
         if vk == 0x2E && (is_composing || in_prediction_mode) {
+            return true;
+        }
+        // Ctrl+Left / Ctrl+Right move editing cursor inside active preedit buffer!
+        if !shift && is_composing && matches!(vk, 0x25 | 0x27) {
             return true;
         }
         return false;
@@ -1247,9 +1746,10 @@ fn should_eat_key_ctx(
             0x41..=0x5A | 0x30..=0x39 => true,
             // Space, Tab, Enter, Backspace, Escape
             0x20 | 0x09 | 0x0D | 0x08 | 0x1B => true,
-            // Paging & navigation: `-` (0xBD), `=` (0xBB), PageUp (0x21), PageDown (0x22),
-            // Left (0x25), Up (0x26), Right (0x27), Down (0x28)
-            0xBD | 0xBB | 0x21 | 0x22 | 0x25..=0x28 => true,
+            // Paging, navigation & mid-preedit editing: `-` (0xBD), `=` (0xBB),
+            // PageUp (0x21), PageDown (0x22), End (0x23), Home (0x24),
+            // Left (0x25), Up (0x26), Right (0x27), Down (0x28), Delete (0x2E)
+            0xBD | 0xBB | 0x21..=0x28 | 0x2E => true,
             // Printable ASCII punctuation (auto-commits + appends punctuation)
             _ => ch.is_some_and(|c| !c.is_control()),
         };
@@ -1263,20 +1763,20 @@ fn should_eat_key_ctx(
             0x31..=0x35 if !shift => true,
             // Letters start typing / filter predictions
             0x41..=0x5A => true,
-            // Smart ZH punctuation right after Chinese commit
-            _ => last_committed_cjk && ch.is_some_and(is_smart_punct),
+            // Smart ZH punctuation right after Chinese commit (only when enabled!)
+            _ => smart_punctuation && last_committed_cjk && ch.is_some_and(is_smart_punct),
         };
     }
 
-    // Idle state: eat letters A..Z, smart punctuation after CJK/ZH-punct,
-    // and opening/Chinese-specific marks (`"`, `<`, `[`, `\`, `^`, `$`) at line start outside code editors.
+    // Idle state: eat letters A..Z, smart punctuation after CJK/ZH-punct (when enabled!),
+    // and opening/Chinese-specific marks (`"`, `'`, `(`, `<`, `[`, `\`, `^`, `$`) at line start outside code editors.
     if matches!(vk, 0x41..=0x5A) {
         return true;
     }
-    if last_committed_cjk && ch.is_some_and(is_smart_punct) {
+    if smart_punctuation && last_committed_cjk && ch.is_some_and(is_smart_punct) {
         return true;
     }
-    if !is_code_app && !last_committed_ascii && ch.is_some_and(is_start_of_line_zh_punct) {
+    if smart_punctuation && !is_code_app && !last_committed_ascii && ch.is_some_and(is_start_of_line_zh_punct) {
         return true;
     }
     false
@@ -1290,7 +1790,7 @@ fn is_smart_punct(c: char) -> bool {
 }
 
 fn is_start_of_line_zh_punct(c: char) -> bool {
-    matches!(c, '"' | '<' | '[' | '\\' | '^' | '$')
+    matches!(c, '"' | '\'' | '(' | '<' | '[' | '\\' | '^' | '$')
 }
 
 fn is_cjk_or_zh_punct(c: char) -> bool {
@@ -1377,97 +1877,192 @@ fn query_caret_rect(ctx: &ITfContext, ec: u32, range: Option<&ITfRange>) -> Opti
     None
 }
 
-/// Read-write edit session to commit finalized text, update inline preedit composition,
-/// move selection cleanly to `TF_ANCHOR_END`, and sync the live caret rect to `ime-daemon.exe`.
+/// Collapse selection to a specific UTF-16 offset inside `range` (or `TF_ANCHOR_END` when
+/// `utf16_offset >= total_utf16`) without leaking any COM `ITfRange`.
+fn select_preedit_caret(ctx: &ITfContext, ec: u32, range: &ITfRange, utf16_offset: usize, total_utf16: usize) {
+    if let Ok(caret) = unsafe { range.Clone() } {
+        if utf16_offset >= total_utf16 {
+            collapse_and_select_end(ctx, ec, &caret);
+        } else {
+            let _ = unsafe { caret.Collapse(ec, TF_ANCHOR_START) };
+            let mut shifted = 0i32;
+            let _ = unsafe { caret.ShiftStart(ec, utf16_offset as i32, &mut shifted, std::ptr::null()) };
+            let _ = unsafe { caret.Collapse(ec, TF_ANCHOR_START) };
+            let mut sel = [TF_SELECTION {
+                range: ManuallyDrop::new(Some(caret)),
+                style: Default::default(),
+            }];
+            let _ = unsafe { ctx.SetSelection(ec, &sel) };
+            unsafe {
+                ManuallyDrop::drop(&mut sel[0].range);
+            }
+        }
+    } else {
+        collapse_and_select_end(ctx, ec, range);
+    }
+}
+
+/// Apply our dotted-underline display attribute (`GUID_PROP_ATTRIBUTE`) onto an active preedit range.
+fn apply_input_display_attr(ctx: &ITfContext, ec: u32, range: &ITfRange, attr_atom: u32) {
+    if attr_atom == 0 {
+        return;
+    }
+    if let Ok(prop) = unsafe { ctx.GetProperty(&GUID_PROP_ATTRIBUTE) } {
+        let var = windows::core::VARIANT::from(attr_atom as i32);
+        let _ = unsafe { prop.SetValue(ec, range, &var) };
+    }
+}
+
+/// Read-write edit session to commit finalized text, update inline preedit composition with
+/// dotted-underline display attributes, position the caret at `preedit_cursor_chars`, and sync
+/// the live caret rect to `ime-daemon.exe`.
+///
+/// Re-entrancy safe: NEVER holds `self.comp_slot.borrow_mut()` across `EndComposition` or
+/// `StartComposition` (which may synchronously re-enter `ITfCompositionSink::OnCompositionTerminated`).
 #[implement(ITfEditSession)]
 struct CommitAndPreeditSession {
     ctx: ITfContext,
     commit_text: Option<String>,
     preedit: String,
+    preedit_cursor_chars: u32,
+    input_attr_atom: u32,
     comp_sink: Option<ITfCompositionSink>,
     comp_slot: Rc<RefCell<Option<ITfComposition>>>,
     pipe: Rc<RefCell<PipeClient>>,
     session_id: u64,
 }
 
+impl CommitAndPreeditSession {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        ctx: ITfContext,
+        commit_text: Option<String>,
+        preedit: String,
+        preedit_cursor_chars: u32,
+        input_attr_atom: u32,
+        comp_sink: Option<ITfCompositionSink>,
+        comp_slot: Rc<RefCell<Option<ITfComposition>>>,
+        pipe: Rc<RefCell<PipeClient>>,
+        session_id: u64,
+    ) -> Self {
+        LIVE_OBJECTS.fetch_add(1, Ordering::AcqRel);
+        Self {
+            ctx,
+            commit_text,
+            preedit,
+            preedit_cursor_chars,
+            input_attr_atom,
+            comp_sink,
+            comp_slot,
+            pipe,
+            session_id,
+        }
+    }
+}
+
+impl Drop for CommitAndPreeditSession {
+    fn drop(&mut self) {
+        LIVE_OBJECTS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 impl ITfEditSession_Impl for CommitAndPreeditSession_Impl {
     fn DoEditSession(&self, ec: u32) -> windows::core::Result<()> {
-        let mut comp_opt = self.comp_slot.borrow_mut();
-        let mut caret_range: Option<ITfRange> = None;
+        catch_unwind(AssertUnwindSafe(|| {
+            let mut caret_range: Option<ITfRange> = None;
 
-        // 1. Handle finalized commit (replaces any active composition, moves caret to end, and ends it)
-        if let Some(ref commit) = self.commit_text {
-            let wide: Vec<u16> = commit.encode_utf16().collect();
-            if let Some(comp) = comp_opt.take() {
-                if let Ok(range) = unsafe { comp.GetRange() } {
-                    let _ = unsafe { range.SetText(ec, 0, &wide) };
-                    collapse_and_select_end(&self.ctx, ec, &range);
-                    caret_range = Some(range);
-                }
-                let _ = unsafe { comp.EndComposition(ec) };
-            } else if let Ok(insert) = self.ctx.cast::<ITfInsertAtSelection>() {
-                if let Ok(range) = unsafe {
-                    insert.InsertTextAtSelection(ec, INSERT_TEXT_AT_SELECTION_FLAGS(0), &wide)
-                } {
-                    collapse_and_select_end(&self.ctx, ec, &range);
-                    caret_range = Some(range);
-                }
-            }
-        }
-
-        // 2. Update or clear inline preedit composition
-        if self.preedit.is_empty() {
-            if let Some(comp) = comp_opt.take() {
-                if let Ok(range) = unsafe { comp.GetRange() } {
-                    let _ = unsafe { range.SetText(ec, 0, &[]) };
-                    collapse_and_select_end(&self.ctx, ec, &range);
-                    caret_range = Some(range);
-                }
-                let _ = unsafe { comp.EndComposition(ec) };
-            }
-        } else {
-            let wide: Vec<u16> = self.preedit.encode_utf16().collect();
-            if let Some(ref comp) = *comp_opt {
-                if let Ok(range) = unsafe { comp.GetRange() } {
-                    let _ = unsafe { range.SetText(ec, 0, &wide) };
-                    collapse_and_select_end(&self.ctx, ec, &range);
-                    caret_range = Some(range);
-                }
-            } else if let (Ok(insert), Ok(ctx_comp)) = (
-                self.ctx.cast::<ITfInsertAtSelection>(),
-                self.ctx.cast::<ITfContextComposition>(),
-            ) {
-                if let Ok(range) =
-                    unsafe { insert.InsertTextAtSelection(ec, TF_IAS_QUERYONLY, &[]) }
-                {
-                    if let Ok(comp) =
-                        unsafe { ctx_comp.StartComposition(ec, &range, self.comp_sink.as_ref()) }
-                    {
-                        if let Ok(crange) = unsafe { comp.GetRange() } {
-                            let _ = unsafe { crange.SetText(ec, 0, &wide) };
-                            collapse_and_select_end(&self.ctx, ec, &crange);
-                            caret_range = Some(crange);
+            // 1. Handle finalized commit (replaces any active composition, moves caret to end, and ends it)
+            if let Some(ref commit) = self.commit_text {
+                let wide: Vec<u16> = commit.encode_utf16().collect();
+                let existing_comp = self.comp_slot.borrow_mut().take();
+                if let Some(comp) = existing_comp {
+                    if let Ok(range) = unsafe { comp.GetRange() } {
+                        if let Ok(prop) = unsafe { self.ctx.GetProperty(&GUID_PROP_ATTRIBUTE) } {
+                            let _ = unsafe { prop.Clear(ec, &range) };
                         }
-                        *comp_opt = Some(comp);
+                        let _ = unsafe { range.SetText(ec, 0, &wide) };
+                        collapse_and_select_end(&self.ctx, ec, &range);
+                        caret_range = Some(range);
+                    }
+                    // Safe: `comp_slot` borrow is already dropped before calling EndComposition!
+                    let _ = unsafe { comp.EndComposition(ec) };
+                } else if let Ok(insert) = self.ctx.cast::<ITfInsertAtSelection>() {
+                    if let Ok(range) = unsafe {
+                        insert.InsertTextAtSelection(ec, INSERT_TEXT_AT_SELECTION_FLAGS(0), &wide)
+                    } {
+                        collapse_and_select_end(&self.ctx, ec, &range);
+                        caret_range = Some(range);
                     }
                 }
             }
-        }
 
-        drop(comp_opt);
+            // 2. Update or clear inline preedit composition
+            if self.preedit.is_empty() {
+                let existing_comp = self.comp_slot.borrow_mut().take();
+                if let Some(comp) = existing_comp {
+                    if let Ok(range) = unsafe { comp.GetRange() } {
+                        if let Ok(prop) = unsafe { self.ctx.GetProperty(&GUID_PROP_ATTRIBUTE) } {
+                            let _ = unsafe { prop.Clear(ec, &range) };
+                        }
+                        let _ = unsafe { range.SetText(ec, 0, &[]) };
+                        collapse_and_select_end(&self.ctx, ec, &range);
+                        caret_range = Some(range);
+                    }
+                    let _ = unsafe { comp.EndComposition(ec) };
+                }
+            } else {
+                let wide: Vec<u16> = self.preedit.encode_utf16().collect();
+                let utf16_cursor: usize = self
+                    .preedit
+                    .chars()
+                    .take(self.preedit_cursor_chars as usize)
+                    .map(|c| c.len_utf16())
+                    .sum();
+                let existing_comp = self.comp_slot.borrow().clone();
+                if let Some(comp) = existing_comp {
+                    if let Ok(range) = unsafe { comp.GetRange() } {
+                        let _ = unsafe { range.SetText(ec, 0, &wide) };
+                        apply_input_display_attr(&self.ctx, ec, &range, self.input_attr_atom);
+                        select_preedit_caret(&self.ctx, ec, &range, utf16_cursor, wide.len());
+                        caret_range = Some(range);
+                    }
+                } else if let (Ok(insert), Ok(ctx_comp)) = (
+                    self.ctx.cast::<ITfInsertAtSelection>(),
+                    self.ctx.cast::<ITfContextComposition>(),
+                ) {
+                    if let Ok(range) =
+                        unsafe { insert.InsertTextAtSelection(ec, TF_IAS_QUERYONLY, &[]) }
+                    {
+                        // Safe: `comp_slot` is NOT borrowed across `StartComposition`!
+                        if let Ok(comp) =
+                            unsafe { ctx_comp.StartComposition(ec, &range, self.comp_sink.as_ref()) }
+                        {
+                            if let Ok(crange) = unsafe { comp.GetRange() } {
+                                let _ = unsafe { crange.SetText(ec, 0, &wide) };
+                                apply_input_display_attr(&self.ctx, ec, &crange, self.input_attr_atom);
+                                select_preedit_caret(&self.ctx, ec, &crange, utf16_cursor, wide.len());
+                                caret_range = Some(crange);
+                            }
+                            *self.comp_slot.borrow_mut() = Some(comp);
+                        }
+                    }
+                }
+            }
 
-        // 3. Query caret screen bounding box directly inside this edit session and send to daemon!
-        if let Some(rc) = query_caret_rect(&self.ctx, ec, caret_range.as_ref()) {
-            let _ = self.pipe.borrow_mut().send(&ClientRequest::CaretRect {
-                session_id: self.session_id,
-                x: rc.left,
-                y: rc.bottom.max(rc.top),
-                width: (rc.right - rc.left).max(1),
-                height: (rc.bottom - rc.top).max(16),
-            });
-        }
+            // 3. Query caret screen bounding box directly inside this edit session and send to daemon!
+            if let Some(rc) = query_caret_rect(&self.ctx, ec, caret_range.as_ref()) {
+                let _ = self.pipe.borrow_mut().send(&ClientRequest::CaretRect {
+                    session_id: self.session_id,
+                    x: rc.left,
+                    y: rc.bottom.max(rc.top),
+                    width: (rc.right - rc.left).max(1),
+                    height: (rc.bottom - rc.top).max(16),
+                });
+            }
 
-        Ok(())
+            Ok(())
+        }))
+        .unwrap_or(Ok(()))
     }
 }
 
@@ -1482,49 +2077,92 @@ struct ReadSurroundingTextSession {
     last_committed_ascii: Rc<Cell<bool>>,
 }
 
+impl ReadSurroundingTextSession {
+    fn new(
+        ctx: ITfContext,
+        pipe: Rc<RefCell<PipeClient>>,
+        session_id: u64,
+        last_committed_cjk: Rc<Cell<bool>>,
+        last_committed_ascii: Rc<Cell<bool>>,
+    ) -> Self {
+        LIVE_OBJECTS.fetch_add(1, Ordering::AcqRel);
+        Self {
+            ctx,
+            pipe,
+            session_id,
+            last_committed_cjk,
+            last_committed_ascii,
+        }
+    }
+}
+
+impl Drop for ReadSurroundingTextSession {
+    fn drop(&mut self) {
+        LIVE_OBJECTS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 impl ITfEditSession_Impl for ReadSurroundingTextSession_Impl {
     fn DoEditSession(&self, ec: u32) -> windows::core::Result<()> {
-        let mut sel = [TF_SELECTION::default()];
-        let mut fetched = 0u32;
-        if unsafe {
-            self.ctx
-                .GetSelection(ec, TF_DEFAULT_SELECTION, &mut sel, &mut fetched)
-        }
-        .is_err()
-            || fetched == 0
-        {
-            return Ok(());
-        }
-        let range_opt = unsafe { ManuallyDrop::take(&mut sel[0].range) };
-        let Some(range) = range_opt else {
-            return Ok(());
-        };
-        let Ok(before) = (unsafe { range.Clone() }) else {
-            return Ok(());
-        };
-        if unsafe { before.Collapse(ec, TF_ANCHOR_START) }.is_err() {
-            return Ok(());
-        }
-        let mut shifted = 0i32;
-        if unsafe { before.ShiftStart(ec, -48, &mut shifted, std::ptr::null()) }.is_err()
-            || shifted == 0
-        {
-            return Ok(());
-        }
-        let mut buf = [0u16; 64];
-        let mut len = 0u32;
-        if unsafe { before.GetText(ec, 0, &mut buf, &mut len) }.is_ok() && len > 0 {
-            let text = String::from_utf16_lossy(&buf[..(len as usize).min(buf.len())]);
-            if let Some(last_ch) = text.trim_end_matches([' ', '\t']).chars().last() {
-                self.last_committed_cjk.set(is_cjk_or_zh_punct(last_ch));
-                self.last_committed_ascii.set(last_ch.is_ascii_alphanumeric());
+        catch_unwind(AssertUnwindSafe(|| {
+            let mut sel = [TF_SELECTION::default()];
+            let mut fetched = 0u32;
+            if unsafe {
+                self.ctx
+                    .GetSelection(ec, TF_DEFAULT_SELECTION, &mut sel, &mut fetched)
             }
-            let _ = self.pipe.borrow_mut().send(&ClientRequest::SurroundingText {
-                session_id: self.session_id,
-                text_before_caret: text,
-            });
-        }
-        Ok(())
+            .is_err()
+                || fetched == 0
+            {
+                return Ok(());
+            }
+            let range_opt = unsafe { ManuallyDrop::take(&mut sel[0].range) };
+            let Some(range) = range_opt else {
+                return Ok(());
+            };
+            let Ok(before) = (unsafe { range.Clone() }) else {
+                return Ok(());
+            };
+            if unsafe { before.Collapse(ec, TF_ANCHOR_START) }.is_err() {
+                return Ok(());
+            }
+            let mut shifted = 0i32;
+            let shift_ok =
+                unsafe { before.ShiftStart(ec, -48, &mut shifted, std::ptr::null()) }.is_ok();
+            if !shift_ok || shifted == 0 {
+                // Start of document: explicitly reset punctuation flags & daemon left_context!
+                self.last_committed_cjk.set(false);
+                self.last_committed_ascii.set(false);
+                let _ = self.pipe.borrow_mut().send(&ClientRequest::SurroundingText {
+                    session_id: self.session_id,
+                    text_before_caret: String::new(),
+                });
+                return Ok(());
+            }
+            let mut buf = [0u16; 64];
+            let mut len = 0u32;
+            if unsafe { before.GetText(ec, 0, &mut buf, &mut len) }.is_ok() {
+                let text = String::from_utf16_lossy(&buf[..(len as usize).min(buf.len())]);
+                let line = text
+                    .rsplit(['\n', '\r'])
+                    .next()
+                    .unwrap_or("")
+                    .trim_end_matches([' ', '\t']);
+                if let Some(last_ch) = line.chars().last() {
+                    self.last_committed_cjk.set(is_cjk_or_zh_punct(last_ch));
+                    self.last_committed_ascii.set(last_ch.is_ascii_alphanumeric());
+                } else {
+                    self.last_committed_cjk.set(false);
+                    self.last_committed_ascii.set(false);
+                }
+                let _ = self.pipe.borrow_mut().send(&ClientRequest::SurroundingText {
+                    session_id: self.session_id,
+                    text_before_caret: text,
+                });
+            }
+            Ok(())
+        }))
+        .unwrap_or(Ok(()))
     }
 }
 
@@ -1532,9 +2170,13 @@ struct ClickCallbackState {
     thread_mgr: ITfThreadMgr,
     client_id: u32,
     composition: Rc<RefCell<Option<ITfComposition>>>,
+    comp_sink: Option<ITfCompositionSink>,
+    input_attr_atom: u32,
     pipe: Rc<RefCell<PipeClient>>,
     session_id: u64,
     english_mode: Rc<Cell<bool>>,
+    smart_punctuation: Rc<Cell<bool>>,
+    is_password_field: Rc<Cell<bool>>,
     is_composing: Rc<Cell<bool>>,
     in_prediction_mode: Rc<Cell<bool>>,
     last_committed_cjk: Rc<Cell<bool>>,
@@ -1610,13 +2252,15 @@ unsafe extern "system" fn click_callback_wnd_proc(
                 as *const ClickCallbackState;
             if !ptr.is_null() {
                 let st = unsafe { &*ptr };
-                if !st.english_mode.get() {
+                if !st.english_mode.get() && !st.is_password_field.get() {
                     let index = (wparam.0 & 0xFF) as u8;
                     if let Some(DaemonResponse::Action {
                         consumed: true,
                         commit_text,
                         preedit,
+                        preedit_cursor_chars,
                         prediction_mode,
+                        smart_punctuation,
                         ..
                     }) = st.pipe.borrow_mut().send(&ClientRequest::SelectCandidate {
                         session_id: st.session_id,
@@ -1624,6 +2268,7 @@ unsafe extern "system" fn click_callback_wnd_proc(
                     }) {
                         st.is_composing.set(!preedit.is_empty());
                         st.in_prediction_mode.set(prediction_mode);
+                        st.smart_punctuation.set(smart_punctuation);
                         if let Some(ref committed) = commit_text {
                             if let Some(last_ch) = committed.chars().last() {
                                 st.last_committed_cjk.set(is_cjk_or_zh_punct(last_ch));
@@ -1636,15 +2281,17 @@ unsafe extern "system" fn click_callback_wnd_proc(
                                     || !preedit.is_empty()
                                     || st.composition.borrow().is_some()
                                 {
-                                    let session: ITfEditSession = CommitAndPreeditSession {
-                                        ctx: ctx.clone(),
+                                    let session: ITfEditSession = CommitAndPreeditSession::new(
+                                        ctx.clone(),
                                         commit_text,
                                         preedit,
-                                        comp_sink: None,
-                                        comp_slot: st.composition.clone(),
-                                        pipe: st.pipe.clone(),
-                                        session_id: st.session_id,
-                                    }
+                                        preedit_cursor_chars,
+                                        st.input_attr_atom,
+                                        st.comp_sink.clone(),
+                                        st.composition.clone(),
+                                        st.pipe.clone(),
+                                        st.session_id,
+                                    )
                                     .into();
                                     let _ = unsafe {
                                         ctx.RequestEditSession(
@@ -1758,6 +2405,12 @@ fn is_password_or_disabled_context(
     let ctx_ref = pic.or(owned_ctx.as_ref());
 
     if let Some(ctx) = ctx_ref {
+        // Also respect read-only TSF contexts (`TS_SD_READONLY`).
+        if let Ok(status) = unsafe { ctx.GetStatus() } {
+            if (status.dwDynamicFlags & TS_SD_READONLY) != 0 {
+                return true;
+            }
+        }
         if let Ok(cm) = ctx.cast::<ITfCompartmentMgr>() {
             for guid in [
                 &GUID_COMPARTMENT_KEYBOARD_DISABLED,
@@ -1992,23 +2645,38 @@ fn render_mode_hicon(english_mode: bool) -> windows::core::Result<HICON> {
 /// displays live Chinese (`中`) or English passthrough (`英`) icon right next to `简体`.
 #[implement(ITfLangBarItemButton, ITfSource)]
 struct LingTypeLangBarButton {
+    thread_mgr: ITfThreadMgr,
     english_mode: Rc<Cell<bool>>,
     updating_compartment: Rc<Cell<bool>>,
     sinks: Rc<RefCell<Vec<(u32, ITfLangBarItemSink)>>>,
+    composition: Rc<RefCell<Option<ITfComposition>>>,
+    is_composing: Rc<Cell<bool>>,
+    in_prediction_mode: Rc<Cell<bool>>,
     next_cookie: Cell<u32>,
     openclose_comp: Option<ITfCompartment>,
     conv_comp: Option<ITfCompartment>,
     client_id: u32,
     pipe: Rc<RefCell<PipeClient>>,
-    session_id: u64,
+    // Split u64 into (lo, hi) so `align_of::<LingTypeLangBarButton>() == align_of::<usize>()` on i686!
+    session_id_lo: u32,
+    session_id_hi: u32,
 }
 
 impl LingTypeLangBarButton {
+    #[inline]
+    fn session_id(&self) -> u64 {
+        ((self.session_id_hi as u64) << 32) | (self.session_id_lo as u64)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn new(
+        thread_mgr: ITfThreadMgr,
         english_mode: Rc<Cell<bool>>,
         updating_compartment: Rc<Cell<bool>>,
         sinks: Rc<RefCell<Vec<(u32, ITfLangBarItemSink)>>>,
+        composition: Rc<RefCell<Option<ITfComposition>>>,
+        is_composing: Rc<Cell<bool>>,
+        in_prediction_mode: Rc<Cell<bool>>,
         openclose_comp: Option<ITfCompartment>,
         conv_comp: Option<ITfCompartment>,
         client_id: u32,
@@ -2017,15 +2685,20 @@ impl LingTypeLangBarButton {
     ) -> Self {
         LIVE_OBJECTS.fetch_add(1, Ordering::AcqRel);
         Self {
+            thread_mgr,
             english_mode,
             updating_compartment,
             sinks,
+            composition,
+            is_composing,
+            in_prediction_mode,
             next_cookie: Cell::new(1),
             openclose_comp,
             conv_comp,
             client_id,
             pipe,
-            session_id,
+            session_id_lo: session_id as u32,
+            session_id_hi: (session_id >> 32) as u32,
         }
     }
 }
@@ -2116,10 +2789,20 @@ impl ITfLangBarItemButton_Impl for LingTypeLangBarButton_Impl {
         let now_english = !self.english_mode.get();
         self.english_mode.set(now_english);
         if now_english {
-            let _ = self.pipe.borrow_mut().send(&ClientRequest::ResetSession {
-                session_id: self.session_id,
-            });
+            clear_active_composition(
+                &self.thread_mgr,
+                self.client_id,
+                &self.composition,
+                &self.is_composing,
+                &self.in_prediction_mode,
+                &self.pipe,
+                self.session_id(),
+            );
         }
+        let _ = self.pipe.borrow_mut().send(&ClientRequest::ShowModeHud {
+            session_id: self.session_id(),
+            label: if now_english { "英".into() } else { "中".into() },
+        });
         self.updating_compartment.set(true);
         if let Some(ref open_comp) = self.openclose_comp {
             let var = windows::core::VARIANT::from(i32::from(!now_english));
@@ -2265,6 +2948,15 @@ mod tests {
         assert!(is_win32_edit_class("Edit"));
         assert!(is_win32_edit_class("RICHEDIT50W"));
         assert!(!is_win32_edit_class("Chrome_WidgetWin_1"));
+    }
+
+    #[test]
+    fn com_structs_match_pointer_alignment_for_wow64_safety() {
+        assert_eq!(std::mem::align_of::<LingTypeTip>(), std::mem::align_of::<usize>());
+        assert_eq!(
+            std::mem::align_of::<LingTypeLangBarButton>(),
+            std::mem::align_of::<usize>()
+        );
     }
 
     #[test]

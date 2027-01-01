@@ -70,6 +70,12 @@ pub enum KeyInput {
     SelectNext,
     /// Move candidate highlight left (`Left` arrow; flips to previous page at page start).
     SelectPrev,
+    /// Mid-preedit cursor editing (`Ctrl+Left`, `Ctrl+Right`, `Home`, `End`, `Delete`).
+    CursorLeft,
+    CursorRight,
+    CursorHome,
+    CursorEnd,
+    Delete,
     /// Explicitly ban/forget candidate at 0-based index on the current page (`Ctrl+Del`).
     BanCandidate(usize),
     /// Quick-toggle proactive post-commit auto-prediction (`Ctrl+Shift+P`).
@@ -84,6 +90,8 @@ pub struct EngineOutcome {
     pub commit: Option<String>,
     /// Current formatted preedit string (empty in idle or proactive prediction mode).
     pub preedit: String,
+    /// Character offset of the editing caret inside `preedit` (for mid-buffer editing).
+    pub preedit_cursor_chars: usize,
     /// Optional inline ghost continuation preview (used in Proactive Prediction mode).
     pub ghost_preview: Option<String>,
     /// `true` when displaying post-commit proactive predictions (0 new chars typed).
@@ -105,6 +113,7 @@ pub struct SessionState {
     pub app_context: AppContext,
     pub is_password_field: bool,
     raw_buffer: String,
+    cursor_byte: usize,
     locked_segments: Vec<(String, String, Vec<String>)>,
     just_partial_committed: bool,
     left_context: Vec<String>,
@@ -124,6 +133,7 @@ impl Default for SessionState {
             app_context: AppContext::General,
             is_password_field: false,
             raw_buffer: String::new(),
+            cursor_byte: 0,
             locked_segments: Vec::new(),
             just_partial_committed: false,
             left_context: Vec::new(),
@@ -153,6 +163,7 @@ pub struct ImeEngine {
     app_context: AppContext,
     is_password_field: bool,
     raw_buffer: String,
+    cursor_byte: usize,
     locked_segments: Vec<(String, String, Vec<String>)>,
     just_partial_committed: bool,
     left_context: Vec<String>,
@@ -179,6 +190,7 @@ impl ImeEngine {
             app_context: AppContext::General,
             is_password_field: false,
             raw_buffer: String::new(),
+            cursor_byte: 0,
             locked_segments: Vec::new(),
             just_partial_committed: false,
             left_context: Vec::new(),
@@ -210,6 +222,7 @@ impl ImeEngine {
             app_context: AppContext::General,
             is_password_field: false,
             raw_buffer: String::new(),
+            cursor_byte: 0,
             locked_segments: Vec::new(),
             just_partial_committed: false,
             left_context: Vec::new(),
@@ -297,6 +310,7 @@ impl ImeEngine {
 
     pub fn clear_ephemeral_state(&mut self) {
         self.raw_buffer.clear();
+        self.cursor_byte = 0;
         self.locked_segments.clear();
         self.just_partial_committed = false;
         self.candidates.clear();
@@ -328,6 +342,10 @@ impl ImeEngine {
             .unwrap_or("")
             .trim_end_matches([' ', '\t']);
         if line.is_empty() {
+            // Blank line / start of document: clear stale context and reset paired quotes!
+            self.left_context.clear();
+            self.double_quote_open = false;
+            self.single_quote_open = false;
             return;
         }
 
@@ -412,6 +430,7 @@ impl ImeEngine {
             app_context: std::mem::replace(&mut self.app_context, AppContext::General),
             is_password_field: std::mem::replace(&mut self.is_password_field, false),
             raw_buffer: std::mem::take(&mut self.raw_buffer),
+            cursor_byte: std::mem::replace(&mut self.cursor_byte, 0),
             locked_segments: std::mem::take(&mut self.locked_segments),
             just_partial_committed: std::mem::replace(&mut self.just_partial_committed, false),
             left_context: std::mem::take(&mut self.left_context),
@@ -431,6 +450,7 @@ impl ImeEngine {
         self.app_context = state.app_context;
         self.is_password_field = state.is_password_field;
         self.raw_buffer = state.raw_buffer;
+        self.cursor_byte = state.cursor_byte.min(self.raw_buffer.len());
         self.locked_segments = state.locked_segments;
         self.just_partial_committed = state.just_partial_committed;
         self.left_context = state.left_context;
@@ -494,36 +514,54 @@ impl ImeEngine {
             KeyInput::Char(c)
                 if c.is_ascii_alphabetic()
                     || c == '\''
-                    || c == '_'
                     || c == '-'
+                    || (c == '_'
+                        && (self.app_context == AppContext::Code
+                            || crate::pinyin::looks_strongly_english_or_code(&self.raw_buffer)))
                     || (c.is_ascii_digit() && is_unicode_hex_prefix(&self.raw_buffer)) =>
             {
                 self.just_partial_committed = false;
-                self.raw_buffer.push(c);
+                let pos = self.cursor_byte.min(self.raw_buffer.len());
+                self.raw_buffer.insert(pos, c);
+                self.cursor_byte = pos + c.len_utf8();
                 self.recompute_candidates();
                 self.current_outcome(true, None)
             }
             KeyInput::Digit(d) if (0..=9).contains(&d) && is_unicode_hex_prefix(&self.raw_buffer) => {
                 self.just_partial_committed = false;
-                self.raw_buffer.push((b'0' + d) as char);
+                let pos = self.cursor_byte.min(self.raw_buffer.len());
+                let ch = (b'0' + d) as char;
+                self.raw_buffer.insert(pos, ch);
+                self.cursor_byte = pos + 1;
                 self.recompute_candidates();
                 self.current_outcome(true, None)
             }
             KeyInput::Char(c) if is_punctuation(c) => {
-                // Commit top candidate + smart punctuation seamlessly.
-                let mut commit = self.commit_candidate_at(0).unwrap_or_default();
-                let punct = self.map_smart_punctuation(c, &commit);
-                commit.push_str(&punct);
-                self.push_context_token(punct);
-                self.active_predictions.clear();
-                self.current_outcome(true, Some(commit))
+                // Commit the currently highlighted candidate (not hardcoded #0!) + smart punctuation.
+                let abs = self.page_index * self.config.page_size.max(1) + self.selected_in_page;
+                let commit_opt = self.commit_candidate_at(abs);
+                if let Some(mut commit) = commit_opt {
+                    let punct = self.map_smart_punctuation(c, &commit);
+                    commit.push_str(&punct);
+                    self.push_context_token(punct);
+                    self.active_predictions.clear();
+                    self.current_outcome(true, Some(commit))
+                } else {
+                    // Highlighted item was a partial fragment lock: keep composing without losing punctuation.
+                    self.current_outcome(true, None)
+                }
             }
             KeyInput::Char(c) => {
-                // Non-letter character commits current top candidate and passes char cleanly.
-                let mut commit = self.commit_candidate_at(0).unwrap_or_default();
-                commit.push(c);
-                self.active_predictions.clear();
-                self.current_outcome(true, Some(commit))
+                // Non-letter character commits highlighted candidate and passes char cleanly.
+                let abs = self.page_index * self.config.page_size.max(1) + self.selected_in_page;
+                if let Some(mut commit) = self.commit_candidate_at(abs) {
+                    commit.push(c);
+                    self.push_context_token(c.to_string());
+                    self.active_predictions.clear();
+                    self.current_outcome(true, Some(commit))
+                } else {
+                    self.current_outcome(true, None)
+                }
             }
             KeyInput::Space => {
                 let abs = self.page_index * self.config.page_size.max(1) + self.selected_in_page;
@@ -534,6 +572,40 @@ impl ImeEngine {
                 let abs = self.page_index * self.config.page_size.max(1) + self.selected_in_page;
                 let commit = self.commit_candidate_at(abs);
                 self.current_outcome(true, commit)
+            }
+            KeyInput::CursorLeft => {
+                if self.cursor_byte > 0 {
+                    self.cursor_byte -= 1;
+                }
+                self.current_outcome(true, None)
+            }
+            KeyInput::CursorRight => {
+                if self.cursor_byte < self.raw_buffer.len() {
+                    self.cursor_byte += 1;
+                }
+                self.current_outcome(true, None)
+            }
+            KeyInput::CursorHome => {
+                self.cursor_byte = 0;
+                self.current_outcome(true, None)
+            }
+            KeyInput::CursorEnd => {
+                self.cursor_byte = self.raw_buffer.len();
+                self.current_outcome(true, None)
+            }
+            KeyInput::Delete => {
+                let pos = self.cursor_byte.min(self.raw_buffer.len());
+                if pos < self.raw_buffer.len() {
+                    self.just_partial_committed = false;
+                    self.raw_buffer.remove(pos);
+                    if self.raw_buffer.is_empty() && self.locked_segments.is_empty() {
+                        self.candidates.clear();
+                        self.refresh_proactive_predictions();
+                    } else if !self.raw_buffer.is_empty() {
+                        self.recompute_candidates();
+                    }
+                }
+                self.current_outcome(true, None)
             }
             KeyInput::PageNext => {
                 let ps = self.config.page_size.max(1);
@@ -606,6 +678,7 @@ impl ImeEngine {
                 self.locked_segments.clear();
                 self.just_partial_committed = false;
                 let raw = std::mem::take(&mut self.raw_buffer);
+                self.cursor_byte = 0;
                 self.candidates.clear();
                 let combined = format!("{prefix}{raw}");
                 self.record_raw_commit(&combined);
@@ -616,15 +689,26 @@ impl ImeEngine {
                 if self.just_partial_committed && !self.locked_segments.is_empty() {
                     // 1-key Backspace undo right after a partial selection restores the exact preedit!
                     if let Some((_, seg_raw, _)) = self.locked_segments.pop() {
+                        let seg_len = seg_raw.len();
                         self.raw_buffer = format!("{seg_raw}{}", self.raw_buffer);
+                        self.cursor_byte = (self.cursor_byte + seg_len).min(self.raw_buffer.len());
                     }
                     self.just_partial_committed = false;
                     self.recompute_candidates();
                 } else {
                     self.just_partial_committed = false;
-                    self.raw_buffer.pop();
+                    let pos = self.cursor_byte.min(self.raw_buffer.len());
+                    if pos > 0 {
+                        self.raw_buffer.remove(pos - 1);
+                        self.cursor_byte = pos - 1;
+                    } else if let Some((_, seg_raw, _)) = self.locked_segments.pop() {
+                        let seg_len = seg_raw.len();
+                        self.raw_buffer = format!("{seg_raw}{}", self.raw_buffer);
+                        self.cursor_byte = seg_len;
+                    }
                     if self.raw_buffer.is_empty() {
                         if let Some((_, seg_raw, _)) = self.locked_segments.pop() {
+                            self.cursor_byte = seg_raw.len();
                             self.raw_buffer = seg_raw;
                             self.recompute_candidates();
                         } else {
@@ -639,6 +723,7 @@ impl ImeEngine {
             }
             KeyInput::Escape => {
                 self.raw_buffer.clear();
+                self.cursor_byte = 0;
                 self.locked_segments.clear();
                 self.just_partial_committed = false;
                 self.candidates.clear();
@@ -692,6 +777,7 @@ impl ImeEngine {
             // Typing a letter smoothly transitions into normal conversion while filtering predictions!
             KeyInput::Char(c) if c.is_ascii_alphabetic() => {
                 self.raw_buffer.push(c);
+                self.cursor_byte = self.raw_buffer.len();
                 self.recompute_candidates();
                 self.active_predictions.clear();
                 self.current_outcome(true, None)
@@ -729,17 +815,33 @@ impl ImeEngine {
             }
             // CRITICAL UX RULE: Space, Enter, and other keys NEVER get hijacked in Prediction Mode!
             // Dismiss popup and let the key pass straight through to the host app.
-            KeyInput::Space
-            | KeyInput::Enter
-            | KeyInput::PageNext
+            KeyInput::Space => {
+                self.active_predictions.clear();
+                // Track user-inserted space so smart_spacing never emits double spaces!
+                self.push_context_token(" ".to_string());
+                self.passthrough()
+            }
+            KeyInput::Enter => {
+                self.active_predictions.clear();
+                self.left_context.clear();
+                self.passthrough()
+            }
+            KeyInput::Char(c) if c.is_ascii_digit() => {
+                self.active_predictions.clear();
+                self.push_context_token(c.to_string());
+                self.passthrough()
+            }
+            KeyInput::PageNext
             | KeyInput::PagePrev
             | KeyInput::SelectNext
             | KeyInput::SelectPrev
+            | KeyInput::CursorLeft
+            | KeyInput::CursorRight
+            | KeyInput::CursorHome
+            | KeyInput::CursorEnd
+            | KeyInput::Delete
             | KeyInput::Char(_) => {
                 self.active_predictions.clear();
-                if matches!(key, KeyInput::Enter) {
-                    self.left_context.clear();
-                }
                 self.passthrough()
             }
             KeyInput::ToggleProactivePrediction => unreachable!(),
@@ -750,8 +852,22 @@ impl ImeEngine {
         match key {
             KeyInput::Char(c) if c.is_ascii_alphabetic() => {
                 self.raw_buffer.push(c);
+                self.cursor_byte = self.raw_buffer.len();
                 self.recompute_candidates();
                 self.current_outcome(true, None)
+            }
+            KeyInput::Char(c) if c.is_ascii_digit() => {
+                // Track idle digits so `价格3.14` / `10:30` keep ASCII `.` and `:`!
+                self.push_context_token(c.to_string());
+                self.passthrough()
+            }
+            KeyInput::Digit(d) => {
+                self.push_context_token(((b'0' + d) as char).to_string());
+                self.passthrough()
+            }
+            KeyInput::Space => {
+                self.push_context_token(" ".to_string());
+                self.passthrough()
             }
             KeyInput::Char(c) if is_punctuation(c) => {
                 let last = self.left_context.last().cloned().unwrap_or_default();
@@ -835,6 +951,7 @@ impl ImeEngine {
                 self.locked_segments
                     .push((chosen.text, consumed_raw, chosen.tokens));
                 self.raw_buffer = rest;
+                self.cursor_byte = self.raw_buffer.len();
                 self.just_partial_committed = true;
                 self.recompute_candidates();
                 return None;
@@ -856,6 +973,7 @@ impl ImeEngine {
 
         let ctx_vec = self.lm.embed_context(prev2.as_deref(), prev1.as_deref());
         let raw_tail = std::mem::take(&mut self.raw_buffer);
+        self.cursor_byte = 0;
         let locked = std::mem::take(&mut self.locked_segments);
         self.just_partial_committed = false;
         self.candidates.clear();
@@ -935,8 +1053,10 @@ impl ImeEngine {
         let prev2 = self.prev_context(2).map(str::to_string);
         let prev1 = self.prev_context(1).map(str::to_string);
         let ctx_vec = self.lm.embed_context(prev2.as_deref(), prev1.as_deref());
+        // Pass `raw_input: None` so pressing Enter to commit literal ASCII NEVER hijacks
+        // `pinyin_overrides` (e.g. Enter on `women` won't make `"women"` beat `"我们"`!).
         self.memory.record_commit(
-            Some(raw),
+            None,
             raw,
             &[raw.to_string()],
             &self.left_context,
@@ -965,9 +1085,11 @@ impl ImeEngine {
                 preds.retain(|p| script::matches_script_mode(&p.text, script::ScriptMode::Simplified));
             }
             script::ScriptMode::Traditional => {
+                let mut seen = std::collections::HashSet::new();
                 for p in &mut preds {
                     p.text = script::to_traditional(&p.text);
                 }
+                preds.retain(|p| seen.insert(p.text.clone()));
             }
             script::ScriptMode::Both => {
                 preds.retain(|p| !script::is_mixed_script_hybrid(&p.text));
@@ -1005,11 +1127,11 @@ impl ImeEngine {
             return c.to_string();
         }
         let prev_is_zh = prev_text.chars().last().is_some_and(is_cjk_or_zh_punct);
-        // Allow opening/Chinese-specific marks (`"`, `<`, `[`, `\`, `^`, `$`) at the start of an
-        // empty line outside code editors so users can immediately type `“你好”` or `《三体》`!
+        // Allow opening/Chinese-specific marks (`"`, `'`, `(`, `<`, `[`, `\`, `^`, `$`) at the start of an
+        // empty line outside code editors so users can immediately type `“你好”`, `（注）`, or `《三体》`!
         let allow_start_of_line = prev_text.is_empty()
             && self.app_context != AppContext::Code
-            && matches!(c, '"' | '<' | '[' | '\\' | '^' | '$');
+            && matches!(c, '"' | '\'' | '(' | '<' | '[' | '\\' | '^' | '$');
         if !prev_is_zh && !allow_start_of_line {
             return c.to_string();
         }
@@ -1074,6 +1196,7 @@ impl ImeEngine {
             consumed: false,
             commit: None,
             preedit: String::new(),
+            preedit_cursor_chars: 0,
             ghost_preview: None,
             prediction_mode: false,
             page_index: 0,
@@ -1090,11 +1213,17 @@ impl ImeEngine {
             let start = (self.page_index * ps).min(self.candidates.len());
             let end = (start + ps).min(self.candidates.len());
             let visible_len = end.saturating_sub(start);
-            let preedit = format!("{}{}", self.locked_prefix_text(), format_preedit(&self.raw_buffer));
+            let locked = self.locked_prefix_text();
+            let formatted_raw = format_preedit(&self.raw_buffer);
+            let preedit = format!("{locked}{formatted_raw}");
+            // Map `self.cursor_byte` in `raw_buffer` to character offset in `preedit`.
+            let raw_cursor_chars = map_raw_byte_to_formatted_chars(&self.raw_buffer, &formatted_raw, self.cursor_byte);
+            let preedit_cursor_chars = locked.chars().count() + raw_cursor_chars;
             EngineOutcome {
                 consumed,
                 commit,
                 preedit,
+                preedit_cursor_chars,
                 ghost_preview: None,
                 prediction_mode: false,
                 page_index: self.page_index,
@@ -1125,6 +1254,7 @@ impl ImeEngine {
                 consumed,
                 commit,
                 preedit: String::new(),
+                preedit_cursor_chars: 0,
                 ghost_preview,
                 prediction_mode: true,
                 page_index: 0,
@@ -1137,6 +1267,7 @@ impl ImeEngine {
                 consumed,
                 commit,
                 preedit: String::new(),
+                preedit_cursor_chars: 0,
                 ghost_preview: None,
                 prediction_mode: false,
                 page_index: 0,
@@ -1146,6 +1277,32 @@ impl ImeEngine {
             }
         }
     }
+}
+
+/// Map a byte offset inside `raw` to the corresponding character index inside `formatted`
+/// (which may contain extra `'` syllable separators inserted by `format_preedit`).
+fn map_raw_byte_to_formatted_chars(raw: &str, formatted: &str, raw_byte: usize) -> usize {
+    let target = raw_byte.min(raw.len());
+    if target == raw.len() {
+        return formatted.chars().count();
+    }
+    let mut raw_idx = 0usize;
+    let mut fmt_chars = 0usize;
+    let raw_bytes = raw.as_bytes();
+    for ch in formatted.chars() {
+        if raw_idx >= target {
+            break;
+        }
+        if raw_idx < raw_bytes.len() && ch as u32 == raw_bytes[raw_idx] as u32 {
+            raw_idx += 1;
+        } else if ch == '\'' && (raw_idx >= raw_bytes.len() || raw_bytes[raw_idx] != b'\'') {
+            // Synthetic separator inserted by `format_preedit`; advance formatted char count only.
+        } else {
+            raw_idx += ch.len_utf8().min(raw_bytes.len() - raw_idx);
+        }
+        fmt_chars += 1;
+    }
+    fmt_chars
 }
 
 fn is_punctuation(c: char) -> bool {
@@ -1854,5 +2011,88 @@ mod tests {
         let digit = engine.handle_key(KeyInput::Digit(1));
         assert!(digit.commit.is_none());
         assert_eq!(engine.raw_buffer(), "u4e2d1");
+    }
+
+    #[test]
+    fn enter_raw_commit_never_hijacks_pinyin_override() {
+        let mut engine = ImeEngine::with_builtin_seed(EngineConfig::default());
+        for c in "women".chars() {
+            engine.handle_key(KeyInput::Char(c));
+        }
+        let raw = engine.handle_key(KeyInput::Enter);
+        assert_eq!(raw.commit.as_deref(), Some("women"));
+
+        // Typing `women` again MUST still rank `我们` #1, NOT literal `"women"`!
+        let mut out = engine.handle_key(KeyInput::Char('w'));
+        for c in "omen".chars() {
+            out = engine.handle_key(KeyInput::Char(c));
+        }
+        assert_eq!(
+            out.candidates.first().map(|c| c.text.as_str()),
+            Some("我们"),
+            "Enter raw commit must never hijack pinyin overrides: {:?}",
+            out.candidates.iter().take(5).map(|c| &c.text).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn multi_syllable_and_composed_fuzzy_pinyin_work() {
+        let mut cfg = EngineConfig::default();
+        cfg.decoder.fuzzy.z_zh = true;
+        cfg.decoder.fuzzy.an_ang = true;
+        let expanded = cfg.decoder.fuzzy.expand("zang");
+        assert!(expanded.iter().any(|(s, _)| s == "zhang"));
+        assert!(expanded.iter().any(|(s, _)| s == "zan"));
+        assert!(
+            expanded.iter().any(|(s, _)| s == "zhan"),
+            "initial + final fuzzy rules must compose: {expanded:?}"
+        );
+
+        let mut engine = ImeEngine::with_builtin_seed(cfg);
+        engine.zh_lexicon.insert("zhi'dao", "知道", -1.5);
+        let cands = engine.decode_stateless("zidao", &[]);
+        assert!(
+            cands.iter().any(|c| c.text == "知道"),
+            "multi-syllable fuzzy `zidao` -> `知道` must match: {:?}",
+            cands.iter().take(5).map(|c| &c.text).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn decimal_and_time_after_chinese_stay_ascii_and_blank_line_resets_context() {
+        let mut engine = ImeEngine::with_builtin_seed(EngineConfig::default());
+        engine.set_app_context(AppContext::Chat, false);
+        engine.set_surrounding_text("价格");
+        // Typing `3` then `.` -> must NOT turn into `。`!
+        let _ = engine.handle_key(KeyInput::Char('3'));
+        let dot = engine.handle_key(KeyInput::Char('.'));
+        assert!(!dot.consumed, "decimal dot after Chinese + digit must stay ASCII");
+
+        // Blank line resets surrounding text & quote parity cleanly.
+        engine.set_surrounding_text("她说：“你好");
+        engine.set_surrounding_text("");
+        assert!(engine.left_context().is_empty());
+        let open_q = engine.handle_key(KeyInput::Char('"'));
+        assert_eq!(open_q.commit.as_deref(), Some("“"));
+    }
+
+    #[test]
+    fn mid_preedit_cursor_editing_and_traditional_phrases_work() {
+        // Phrase-level S2T disambiguation
+        assert_eq!(script::to_traditional("头发和发现"), "頭髮和發現");
+        assert_eq!(script::to_traditional("里面有面条"), "裡面有麵條");
+        assert_eq!(script::to_traditional("手表表现很好"), "手錶表現很好");
+
+        // Mid-preedit cursor editing: type `womne` -> move left -> fix `ne` to `en` via Delete/Backspace
+        let mut engine = ImeEngine::with_builtin_seed(EngineConfig::default());
+        for c in "wmen".chars() {
+            engine.handle_key(KeyInput::Char(c));
+        }
+        let _ = engine.handle_key(KeyInput::CursorHome);
+        let _ = engine.handle_key(KeyInput::CursorRight);
+        let out = engine.handle_key(KeyInput::Char('o'));
+        assert_eq!(engine.raw_buffer(), "women");
+        assert_eq!(out.candidates.first().map(|c| c.text.as_str()), Some("我们"));
+        assert!(out.preedit_cursor_chars <= out.preedit.chars().count());
     }
 }

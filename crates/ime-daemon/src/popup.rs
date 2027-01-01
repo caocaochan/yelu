@@ -13,9 +13,11 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use std::time::Instant;
+
 use ime_ipc::{CandidateView, WM_YELU_SELECT_CANDIDATE};
-use crate::pipe_server::{flip_active_page, SharedDaemonState};
-use windows::core::{w, Interface, PCWSTR};
+use crate::pipe_server::{flip_active_page, lock_or_recover, SharedDaemonState};
+use windows::core::{w, HRESULT, Interface, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
@@ -23,9 +25,10 @@ use windows::Win32::Graphics::Direct2D::Common::{
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
-    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES,
-    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
+    D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
+    D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteFactory2, IDWriteFontFallback, IDWriteTextFormat,
@@ -33,7 +36,8 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL,
     DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
-    DWRITE_TEXT_METRICS, DWRITE_UNICODE_RANGE, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_TEXT_METRICS, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+    DWRITE_UNICODE_RANGE, DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_SYSTEMBACKDROP_TYPE,
@@ -47,24 +51,27 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows::Win32::UI::Controls::MARGINS;
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, TrackMouseEvent, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
     TME_LEAVE, TRACKMOUSEEVENT, VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, GetClientRect, GetWindowLongPtrW, LoadCursorW, PostMessageW,
-    RegisterClassExW, SetCursor, SetWindowLongPtrW, SetWindowPos, ShowWindow, CREATESTRUCTW,
-    CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTCLIENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND,
-    SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE, WM_APP, WM_CREATE, WM_DPICHANGED, WM_ERASEBKGND,
-    WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WNDCLASSEXW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, GetClientRect, GetWindowLongPtrW, KillTimer, LoadCursorW,
+    PostMessageW, RegisterClassExW, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTCLIENT, HWND_TOPMOST,
+    IDC_ARROW, IDC_HAND, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE, WM_APP, WM_CREATE,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT,
+    WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 
 pub const WM_IME_UPDATE_UI: u32 = WM_APP + 1;
 const WM_MOUSELEAVE_CODE: u32 = 0x02A3;
 const MA_NOACTIVATE: isize = 3;
 const DWMSBT_TRANSIENTWINDOW: i32 = 3; // Windows 11 native Acrylic backdrop
+const HUD_TIMER_ID: usize = 0x7E10;
+const D2DERR_RECREATE_TARGET: HRESULT = HRESULT(0x8899_000C_u32 as i32);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PopupLayout {
@@ -120,7 +127,9 @@ pub struct PopupModel {
     pub visible: bool,
     pub caret_x: i32,
     pub caret_y: i32,
+    pub caret_h: i32,
     pub preedit: String,
+    pub preedit_cursor_chars: usize,
     pub ghost_preview: Option<String>,
     pub prediction_mode: bool,
     pub page_index: usize,
@@ -130,6 +139,9 @@ pub struct PopupModel {
     pub layout: PopupLayout,
     pub theme: PopupTheme,
     pub font_size: PopupFontSize,
+    /// Brief near-caret mode toast (`中` / `英` / `标点 。` / `标点 .`).
+    pub hud_label: Option<String>,
+    pub hud_expires_at: Option<Instant>,
 }
 
 struct PopupState {
@@ -144,6 +156,7 @@ struct PopupState {
     fmt_badge: IDWriteTextFormat,
     fmt_chip: IDWriteTextFormat,
     active_font_size: PopupFontSize,
+    system_dark_mode: bool,
     dark_mode: bool,
     // Hit-test rects in logical DIPs for mouse hover & click!
     cand_rects: Vec<D2D_RECT_F>,
@@ -284,13 +297,16 @@ impl CandidatePopup {
         let dwrite_factory: IDWriteFactory =
             unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
 
-        let init_fs = model.lock().unwrap().font_size;
+        let (init_fs, init_theme) = {
+            let m = lock_or_recover(&model);
+            (m.font_size, m.theme)
+        };
         let (fmt_preedit, fmt_candidate, fmt_badge, fmt_chip) =
             create_text_formats(&dwrite_factory, init_fs)?;
 
         let font_fallback = build_cjk_ext_font_fallback(&dwrite_factory);
-        let init_theme = model.lock().unwrap().theme;
-        let dark_mode = resolve_dark_mode(init_theme);
+        let system_dark_mode = is_windows_dark_mode();
+        let dark_mode = resolve_dark_mode(init_theme, system_dark_mode);
         let state = Box::new(PopupState {
             model: model.clone(),
             shared,
@@ -303,6 +319,7 @@ impl CandidatePopup {
             fmt_badge,
             fmt_chip,
             active_font_size: init_fs,
+            system_dark_mode,
             dark_mode,
             cand_rects: Vec::with_capacity(5),
             prev_page_rect: None,
@@ -364,9 +381,9 @@ impl CandidatePopup {
     }
 }
 
-fn resolve_dark_mode(theme: PopupTheme) -> bool {
+fn resolve_dark_mode(theme: PopupTheme, system_dark: bool) -> bool {
     match theme {
-        PopupTheme::Auto => is_windows_dark_mode(),
+        PopupTheme::Auto => system_dark,
         PopupTheme::Dark => true,
         PopupTheme::Light => false,
     }
@@ -454,7 +471,7 @@ fn sync_appearance(hwnd: HWND, state: &mut PopupState, snap: &PopupModel) {
             state.active_font_size = snap.font_size;
         }
     }
-    let want_dark = resolve_dark_mode(snap.theme);
+    let want_dark = resolve_dark_mode(snap.theme, state.system_dark_mode);
     if want_dark != state.dark_mode {
         state.dark_mode = want_dark;
         apply_win11_acrylic_chrome(hwnd, want_dark);
@@ -497,6 +514,40 @@ unsafe extern "system" fn popup_wnd_proc(
         WM_DPICHANGED => {
             unsafe {
                 let _ = PostMessageW(hwnd, WM_IME_UPDATE_UI, WPARAM(0), LPARAM(0));
+            }
+            LRESULT(0)
+        }
+        WM_SETTINGCHANGE => {
+            let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut PopupState;
+            if !ptr.is_null() {
+                let state = unsafe { &mut *ptr };
+                state.system_dark_mode = is_windows_dark_mode();
+                let snap = lock_or_recover(&state.model).clone();
+                sync_appearance(hwnd, state, &snap);
+                unsafe {
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            if wparam.0 == HUD_TIMER_ID {
+                unsafe {
+                    let _ = KillTimer(hwnd, HUD_TIMER_ID);
+                }
+                let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut PopupState;
+                if !ptr.is_null() {
+                    let state = unsafe { &mut *ptr };
+                    let mut m = lock_or_recover(&state.model);
+                    if m.hud_expires_at.is_some_and(|exp| Instant::now() >= exp) {
+                        m.hud_label = None;
+                        m.hud_expires_at = None;
+                    }
+                    drop(m);
+                    unsafe {
+                        let _ = PostMessageW(hwnd, WM_IME_UPDATE_UI, WPARAM(0), LPARAM(0));
+                    }
+                }
             }
             LRESULT(0)
         }
@@ -604,7 +655,12 @@ unsafe extern "system" fn popup_wnd_proc(
                         };
                         if !dispatched && idx < 5 {
                             // Best-effort fallback if callback HWND wasn't registered yet.
-                            let vk = if idx == 0 { 0x20 } else { 0x31 + idx as u16 };
+                            let pred_mode = lock_or_recover(&state.model).prediction_mode;
+                            let vk = if idx == 0 {
+                                if pred_mode { 0x09 } else { 0x20 }
+                            } else {
+                                0x31 + idx as u16
+                            };
                             send_vk_tap(vk);
                         }
                     }
@@ -629,22 +685,41 @@ unsafe extern "system" fn popup_wnd_proc(
             let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut PopupState;
             if !ptr.is_null() {
                 let state = unsafe { &mut *ptr };
-                let snap = state.model.lock().unwrap().clone();
+                let snap = lock_or_recover(&state.model).clone();
                 sync_appearance(hwnd, state, &snap);
-                if !snap.visible || (snap.preedit.is_empty() && snap.candidates.is_empty()) {
+
+                let has_candidates = snap.visible && (!snap.preedit.is_empty() || !snap.candidates.is_empty());
+                let active_hud = !has_candidates
+                    && snap.hud_label.is_some()
+                    && snap.hud_expires_at.is_some_and(|exp| exp > Instant::now());
+
+                if !has_candidates && !active_hud {
                     state.hovered_cand = None;
                     state.hovered_page_btn = None;
                     unsafe {
+                        let _ = KillTimer(hwnd, HUD_TIMER_ID);
                         let _ = ShowWindow(hwnd, SW_HIDE);
                     }
                 } else {
-                    let dpi = window_dpi(hwnd);
+                    // Use the TARGET monitor's DPI before moving so cross-monitor mixed-DPI
+                    // positioning never mis-sizes or flickers!
+                    let dpi = monitor_dpi_at(snap.caret_x, snap.caret_y, hwnd);
                     let scale = dpi / 96.0;
-                    let (dip_w, dip_h) = measure_popup_dips(state, &snap);
+                    let (dip_w, dip_h) = if has_candidates {
+                        measure_popup_dips(state, &snap)
+                    } else {
+                        let label = snap.hud_label.as_deref().unwrap_or("");
+                        let tw = measure_text_w(state, &state.fmt_candidate, label, 16.0);
+                        ((tw + 26.0).clamp(52.0, 180.0), 34.0)
+                    };
                     let phys_w = (dip_w * scale).ceil() as i32;
                     let phys_h = (dip_h * scale).ceil() as i32;
                     let gap_y = (8.0 * scale).round() as i32;
-                    let flip_margin = (28.0 * scale).round() as i32;
+                    let flip_margin = if snap.caret_h >= 12 {
+                        snap.caret_h + (8.0 * scale).round() as i32
+                    } else {
+                        (28.0 * scale).round() as i32
+                    };
                     let (pos_x, pos_y) = clamp_popup_to_monitor(
                         snap.caret_x,
                         snap.caret_y,
@@ -654,6 +729,16 @@ unsafe extern "system" fn popup_wnd_proc(
                         flip_margin,
                     );
                     unsafe {
+                        if active_hud {
+                            let rem_ms = snap
+                                .hud_expires_at
+                                .map(|exp| exp.saturating_duration_since(Instant::now()).as_millis() as u32)
+                                .unwrap_or(900)
+                                .clamp(100, 1500);
+                            let _ = SetTimer(hwnd, HUD_TIMER_ID, rem_ms, None);
+                        } else {
+                            let _ = KillTimer(hwnd, HUD_TIMER_ID);
+                        }
                         let _ = SetWindowPos(
                             hwnd,
                             HWND_TOPMOST,
@@ -694,6 +779,19 @@ fn window_dpi(hwnd: HWND) -> f32 {
     if raw >= 96 { raw as f32 } else { 96.0 }
 }
 
+fn monitor_dpi_at(x: i32, y: i32, fallback_hwnd: HWND) -> f32 {
+    let hmon = unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) };
+    let mut dpi_x = 0u32;
+    let mut dpi_y = 0u32;
+    if unsafe { GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) }.is_ok()
+        && dpi_x >= 96
+    {
+        dpi_x as f32
+    } else {
+        window_dpi(fallback_hwnd)
+    }
+}
+
 /// Clamp popup coordinates to the monitor work area containing the caret,
 /// flipping cleanly above the caret whenever typing near the bottom of the screen.
 fn clamp_popup_to_monitor(
@@ -726,7 +824,7 @@ fn clamp_popup_to_monitor(
 }
 
 fn measure_text_w(state: &PopupState, fmt: &IDWriteTextFormat, text: &str, fallback_char_w: f32) -> f32 {
-    build_layout(&state.dwrite_factory, fmt, text, state.font_fallback.as_ref())
+    build_layout(&state.dwrite_factory, fmt, text, state.font_fallback.as_ref(), 960.0, 44.0)
         .and_then(|l| {
             let mut met = DWRITE_TEXT_METRICS::default();
             unsafe { l.GetMetrics(&mut met).ok().map(|_| met.widthIncludingTrailingWhitespace) }
@@ -767,7 +865,7 @@ fn measure_popup_dips(state: &PopupState, m: &PopupModel) -> (f32, f32) {
                 let item_w = (text_w + 18.0 + chip_extra).max(46.0);
                 row_w += item_w + if idx > 0 { 6.0 } else { 0.0 };
             }
-            let dip_w = row_w.max(header_w).clamp(190.0, 820.0);
+            let dip_w = row_w.max(header_w).clamp(190.0, 1080.0);
             let dip_h = 42.0 + row_h + 10.0;
             (dip_w, dip_h)
         }
@@ -779,15 +877,30 @@ fn measure_popup_dips(state: &PopupState, m: &PopupModel) -> (f32, f32) {
                 let chip_extra = if m.prediction_mode && idx == 0 { 44.0 } else { 0.0 };
                 max_item_w = max_item_w.max(text_w + 40.0 + chip_extra);
             }
-            let dip_w = max_item_w.max(header_w).clamp(210.0, 460.0);
+            let dip_w = max_item_w.max(header_w).clamp(210.0, 540.0);
             let dip_h = 42.0 + (count.max(1) as f32) * (row_h + 3.0) + 10.0;
             (dip_w, dip_h)
         }
     }
 }
 
+fn format_preedit_with_caret(preedit: &str, cursor_chars: usize) -> String {
+    let total = preedit.chars().count();
+    if cursor_chars >= total {
+        return preedit.to_string();
+    }
+    let mut out = String::with_capacity(preedit.len() + 3);
+    for (idx, ch) in preedit.chars().enumerate() {
+        if idx == cursor_chars {
+            out.push('▏');
+        }
+        out.push(ch);
+    }
+    out
+}
+
 fn paint_popup(hwnd: HWND, state: &mut PopupState) {
-    let snap = state.model.lock().unwrap().clone();
+    let snap = lock_or_recover(&state.model).clone();
     sync_appearance(hwnd, state, &snap);
 
     let dpi = window_dpi(hwnd);
@@ -945,11 +1058,49 @@ fn paint_popup(hwnd: HWND, state: &mut PopupState) {
             None,
         );
 
+        // Compact Mode HUD toast (`中` / `英` / `标点 。` / `标点 .`) when not composing
+        let has_candidates = snap.visible && (!snap.preedit.is_empty() || !snap.candidates.is_empty());
+        if !has_candidates {
+            if let Some(ref hud) = snap.hud_label {
+                let hud_rect = D2D_RECT_F {
+                    left: 4.0,
+                    top: 2.0,
+                    right: w - 4.0,
+                    bottom: h - 2.0,
+                };
+                if let Some(lay) = build_layout(
+                    &state.dwrite_factory,
+                    &state.fmt_candidate,
+                    hud,
+                    state.font_fallback.as_ref(),
+                    (w - 8.0).max(20.0),
+                    (h - 4.0).max(20.0),
+                ) {
+                    let _ = lay.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                    rt.DrawTextLayout(
+                        D2D_POINT_2F { x: 4.0, y: 2.0 },
+                        &lay,
+                        &brush_accent,
+                        D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    );
+                } else {
+                    draw_text(&rt, &state.fmt_chip, hud, hud_rect, &brush_accent);
+                }
+            }
+            if let Err(e) = rt.EndDraw(None, None) {
+                if e.code() == D2DERR_RECREATE_TARGET {
+                    state.render_target = None;
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+            }
+            return;
+        }
+
         // Header Row: Preedit OR "✦ 联想 ▸ <ghost_preview>" + right-aligned pager controls (when multi-page)
         let header_str = if snap.prediction_mode {
             prediction_header_text(&snap)
         } else {
-            snap.preedit.clone()
+            format_preedit_with_caret(&snap.preedit, snap.preedit_cursor_chars)
         };
         let header_right = if snap.total_pages > 1 { w - 92.0 } else { w - 14.0 };
         draw_text(
@@ -1030,13 +1181,20 @@ fn paint_popup(hwnd: HWND, state: &mut PopupState) {
         match snap.layout {
             PopupLayout::Horizontal => {
                 let mut cursor_x = 12.0f32;
+                let max_right = (w - 12.0).max(60.0);
                 for (idx, cand) in snap.candidates.iter().take(5).enumerate() {
                     let label = format!("{} {}", idx + 1, cand.text);
+                    let has_tab_chip = snap.prediction_mode && idx == 0;
+                    let chip_w = if has_tab_chip { 32.0 } else { 0.0 };
+                    let avail_w = (max_right - cursor_x).max(40.0);
+                    let max_text_w = (avail_w - 18.0 - if has_tab_chip { chip_w + 6.0 } else { 0.0 }).max(24.0);
                     let layout = build_layout(
                         &state.dwrite_factory,
                         &state.fmt_candidate,
                         &label,
                         state.font_fallback.as_ref(),
+                        max_text_w,
+                        row_h,
                     );
                     let measured_w = layout
                         .as_ref()
@@ -1044,18 +1202,18 @@ fn paint_popup(hwnd: HWND, state: &mut PopupState) {
                             let mut m = DWRITE_TEXT_METRICS::default();
                             l.GetMetrics(&mut m)
                                 .ok()
-                                .map(|_| m.widthIncludingTrailingWhitespace)
+                                .map(|_| m.widthIncludingTrailingWhitespace.min(max_text_w))
                         })
                         .unwrap_or_else(|| {
-                            24.0 + (cand.text.chars().count() as f32) * snap.font_size.candidate_px()
+                            (24.0 + (cand.text.chars().count() as f32) * snap.font_size.candidate_px())
+                                .min(max_text_w)
                         });
-                    let has_tab_chip = snap.prediction_mode && idx == 0;
-                    let chip_w = if has_tab_chip { 32.0 } else { 0.0 };
-                    let item_w = (measured_w + 18.0 + if has_tab_chip { chip_w + 6.0 } else { 0.0 }).max(46.0);
+                    let item_w = (measured_w + 18.0 + if has_tab_chip { chip_w + 6.0 } else { 0.0 })
+                        .clamp(46.0, avail_w);
                     let pill_rect = D2D_RECT_F {
                         left: cursor_x,
                         top: 42.0,
-                        right: cursor_x + item_w,
+                        right: (cursor_x + item_w).min(max_right),
                         bottom: 42.0 + row_h,
                     };
                     state.cand_rects.push(pill_rect);
@@ -1080,7 +1238,7 @@ fn paint_popup(hwnd: HWND, state: &mut PopupState) {
                             D2D_POINT_2F { x: cursor_x + 9.0, y: 42.0 },
                             lay,
                             brush,
-                            D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                            D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | D2D1_DRAW_TEXT_OPTIONS_CLIP,
                         );
                     } else {
                         draw_text(
@@ -1090,7 +1248,7 @@ fn paint_popup(hwnd: HWND, state: &mut PopupState) {
                             D2D_RECT_F {
                                 left: cursor_x + 9.0,
                                 top: 42.0,
-                                right: cursor_x + item_w + 16.0,
+                                right: pill_rect.right - 6.0,
                                 bottom: 42.0 + row_h,
                             },
                             brush,
@@ -1111,8 +1269,8 @@ fn paint_popup(hwnd: HWND, state: &mut PopupState) {
                         draw_text(&rt, &state.fmt_chip, "Tab", chip_rect, &brush_accent);
                     }
 
-                    cursor_x += item_w + 6.0;
-                    if cursor_x > w - 16.0 {
+                    cursor_x = pill_rect.right + 6.0;
+                    if cursor_x + 40.0 > max_right {
                         break;
                     }
                 }
@@ -1121,11 +1279,15 @@ fn paint_popup(hwnd: HWND, state: &mut PopupState) {
                 let mut cursor_y = 42.0f32;
                 for (idx, cand) in snap.candidates.iter().take(5).enumerate() {
                     let label = format!("{} {}", idx + 1, cand.text);
+                    let has_tab_chip = snap.prediction_mode && idx == 0;
+                    let text_max_w = (w - 30.0 - if has_tab_chip { 46.0 } else { 0.0 }).max(40.0);
                     let layout = build_layout(
                         &state.dwrite_factory,
                         &state.fmt_candidate,
                         &label,
                         state.font_fallback.as_ref(),
+                        text_max_w,
+                        row_h,
                     );
                     let pill_rect = D2D_RECT_F {
                         left: 10.0,
@@ -1155,13 +1317,13 @@ fn paint_popup(hwnd: HWND, state: &mut PopupState) {
                             D2D_POINT_2F { x: 20.0, y: cursor_y },
                             lay,
                             brush,
-                            D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                            D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | D2D1_DRAW_TEXT_OPTIONS_CLIP,
                         );
                     } else {
                         draw_text(&rt, &state.fmt_candidate, &label, pill_rect, brush);
                     }
 
-                    if snap.prediction_mode && idx == 0 {
+                    if has_tab_chip {
                         let chip_rect = D2D_RECT_F {
                             left: pill_rect.right - 42.0,
                             top: cursor_y + (row_h - 18.0) * 0.5,
@@ -1180,7 +1342,13 @@ fn paint_popup(hwnd: HWND, state: &mut PopupState) {
             }
         }
 
-        let _ = rt.EndDraw(None, None);
+        // Handle GPU device lost / sleep-resume / RDP reconnect cleanly!
+        if let Err(e) = rt.EndDraw(None, None) {
+            if e.code() == D2DERR_RECREATE_TARGET {
+                state.render_target = None;
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+        }
     }
 }
 
@@ -1214,9 +1382,19 @@ fn build_layout(
     fmt: &IDWriteTextFormat,
     text: &str,
     fallback: Option<&IDWriteFontFallback>,
+    max_w: f32,
+    max_h: f32,
 ) -> Option<IDWriteTextLayout> {
     let wide: Vec<u16> = text.encode_utf16().collect();
-    let layout = unsafe { factory.CreateTextLayout(&wide, fmt, 640.0, 40.0).ok()? };
+    let layout = unsafe { factory.CreateTextLayout(&wide, fmt, max_w, max_h).ok()? };
+    let trim = DWRITE_TRIMMING {
+        granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+        delimiter: 0,
+        delimiterCount: 0,
+    };
+    unsafe {
+        let _ = layout.SetTrimming(&trim, None);
+    }
     if let Some(fb) = fallback {
         if let Ok(l2) = layout.cast::<IDWriteTextLayout2>() {
             let _ = unsafe { l2.SetFontFallback(fb) };

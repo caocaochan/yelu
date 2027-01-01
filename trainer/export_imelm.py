@@ -46,12 +46,31 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--ckpt", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--check-quant-err", action="store_true", help="Report per-tensor weight quantization SQNR / max error")
     args = parser.parse_args()
 
     ckpt = torch.load(args.ckpt, map_location="cpu", weights_only=False)
     cfg = ckpt["config"]
     vocab: list[str] = ckpt["vocab"]
     sd: dict[str, torch.Tensor] = ckpt["state_dict"]
+
+    quant_sqnrs: list[tuple[str, float]] = []
+    if args.check_quant_err:
+        for name, t in sd.items():
+            if t.ndim == 2:
+                q, scales = quantize_rowwise_int8(t)
+                orig = t.detach().float().cpu().numpy()
+                deq = q.astype(np.float32) * scales[:, None]
+                sig = float(np.mean(orig * orig)) + 1e-12
+                err = float(np.mean((orig - deq) ** 2)) + 1e-12
+                sqnr_db = 10.0 * np.log10(sig / err)
+                quant_sqnrs.append((name, sqnr_db))
+        if quant_sqnrs:
+            worst_name, worst_db = min(quant_sqnrs, key=lambda x: x[1])
+            avg_db = float(np.mean([db for _, db in quant_sqnrs]))
+            print(f"INT8 weight quantization check: avg SQNR = {avg_db:.2f} dB | worst = {worst_db:.2f} dB ({worst_name})")
+            if worst_db < 24.0:
+                print(f"WARNING: {worst_name} has low INT8 SQNR ({worst_db:.2f} dB); consider outlier clipping or QAT.")
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
     with args.out.open("wb") as f:

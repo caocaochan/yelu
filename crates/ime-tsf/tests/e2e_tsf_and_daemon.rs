@@ -12,7 +12,7 @@ use std::process::{Child, Command};
 use std::thread;
 use std::time::Duration;
 
-use ime_ipc::{ClientRequest, DaemonResponse, CLSID_TIP_U128, DEFAULT_PIPE_NAME};
+use ime_ipc::{current_session_pipe_name, ClientRequest, DaemonResponse, CLSID_TIP_U128};
 use windows::core::{Interface, GUID, HRESULT, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, FreeLibrary, HANDLE, LPARAM, POINT, RECT, S_OK, WPARAM};
 use windows::Win32::Storage::FileSystem::{
@@ -27,9 +27,9 @@ use windows::Win32::System::Pipes::WaitNamedPipeW;
 use windows::Win32::UI::TextServices::{
     CLSID_TF_ThreadMgr, GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION,
     GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, GUID_LBI_INPUTMODE, ITfCompartmentMgr, ITfCompositionSink,
-    ITfKeyEventSink, ITfLangBarItemButton, ITfLangBarItemMgr, ITfTextInputProcessor,
-    ITfTextInputProcessorEx, ITfThreadFocusSink, ITfThreadMgr, ITfThreadMgrEventSink,
-    TF_LBI_CLK_LEFT,
+    ITfDisplayAttributeProvider, ITfKeyEventSink, ITfLangBarItemButton, ITfLangBarItemMgr,
+    ITfTextInputProcessor, ITfTextInputProcessorEx, ITfThreadFocusSink, ITfThreadMgr,
+    ITfThreadMgrEventSink, TF_LBI_CLK_LEFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::DestroyIcon;
 
@@ -57,7 +57,8 @@ impl Drop for TestPipe {
 }
 impl TestPipe {
     fn connect_with_retry(attempts: usize) -> Option<Self> {
-        let wide: Vec<u16> = DEFAULT_PIPE_NAME
+        let pipe_name = current_session_pipe_name();
+        let wide: Vec<u16> = pipe_name
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
@@ -196,14 +197,14 @@ fn e2e_daemon_and_tsf_com() {
 
     assert_eq!(pipe.send(&ClientRequest::Ping), DaemonResponse::Pong);
     let sid = 99001u64;
-    assert_eq!(
-        pipe.send(&ClientRequest::FocusChanged {
-            session_id: sid,
-            process_name: "Code.exe".into(),
-            is_password_field: false,
-        }),
-        DaemonResponse::Pong
-    );
+    match pipe.send(&ClientRequest::FocusChanged {
+        session_id: sid,
+        process_name: "Code.exe".into(),
+        is_password_field: false,
+    }) {
+        DaemonResponse::Config { .. } => {}
+        other => panic!("expected DaemonResponse::Config on FocusChanged, got {other:?}"),
+    }
     assert_eq!(
         pipe.send(&ClientRequest::CaretRect {
             session_id: sid,
@@ -388,6 +389,21 @@ fn e2e_daemon_and_tsf_com() {
             let _focus_sink: ITfThreadFocusSink = tip_ex.cast().expect("QI ITfThreadFocusSink");
             let key_sink: ITfKeyEventSink = tip_ex.cast().expect("QI ITfKeyEventSink");
             let _comp_sink: ITfCompositionSink = tip_ex.cast().expect("QI ITfCompositionSink");
+            let disp_prov: ITfDisplayAttributeProvider =
+                tip_ex.cast().expect("QI ITfDisplayAttributeProvider");
+            let disp_enum = disp_prov
+                .EnumDisplayAttributeInfo()
+                .expect("EnumDisplayAttributeInfo");
+            let mut infos = [None];
+            let mut fetched = 0u32;
+            disp_enum.Next(&mut infos, &mut fetched).expect("Next display attr");
+            assert_eq!(fetched, 1);
+            let info = infos[0].take().expect("display attr info");
+            let mut da = Default::default();
+            info.GetAttributeInfo(&mut da).expect("GetAttributeInfo");
+            drop(info);
+            drop(disp_enum);
+            drop(disp_prov);
 
             println!("[32/64] Creating ITfThreadMgr & calling ActivateEx...");
             // Activate on a REAL Windows ITfThreadMgr!

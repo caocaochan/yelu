@@ -25,7 +25,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_NULL, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
-use crate::pipe_server::{serialize_settings_json, SharedDaemonState};
+use crate::pipe_server::{lock_or_recover, serialize_settings_json, SharedDaemonState};
 use crate::popup::{PopupFontSize, PopupLayout, PopupModel, PopupTheme};
 use crate::updater::{
     UpdateKind, UpdateManager, UpdateState, CURRENT_VERSION, WM_TRAY_UPDATE_EVENT,
@@ -61,12 +61,16 @@ const CMD_FUZZY_Z_ZH: usize = 2030;
 const CMD_FUZZY_C_CH: usize = 2031;
 const CMD_FUZZY_S_SH: usize = 2032;
 const CMD_FUZZY_N_L: usize = 2033;
+const CMD_FUZZY_F_H: usize = 2037;
+const CMD_FUZZY_R_L: usize = 2038;
 const CMD_FUZZY_AN_ANG: usize = 2034;
 const CMD_FUZZY_EN_ENG: usize = 2035;
 const CMD_FUZZY_IN_ING: usize = 2036;
 
 const CMD_SMART_SPACING: usize = 2040;
 const CMD_SMART_PUNCT: usize = 2041;
+const CMD_SHIFT_TOGGLE: usize = 2042;
+const CMD_DEFAULT_EN_CODE: usize = 2043;
 
 const CMD_OPEN_DATA_DIR: usize = 2050;
 const CMD_CLEAR_MEMORY: usize = 2051;
@@ -254,20 +258,24 @@ unsafe fn show_tray_menu(owner: HWND, state: &TrayState, pt: POINT) -> usize {
         pred_sens,
         smart_spacing,
         smart_punct,
+        shift_toggle,
+        default_en_in_code,
         fuzzy,
         auto_check_updates,
         layout,
         theme,
         font_size,
     ) = {
-        let st = state.shared.lock().unwrap();
-        let pm = state.popup_model.lock().unwrap();
+        let st = lock_or_recover(&state.shared);
+        let pm = lock_or_recover(&state.popup_model);
         (
             st.engine.config.decoder.script_mode,
             st.engine.config.prediction.enabled,
             st.engine.config.prediction.sensitivity,
             st.engine.config.decoder.smart_spacing,
             st.engine.config.smart_punctuation,
+            st.shift_toggle,
+            st.default_en_in_code,
             st.engine.config.decoder.fuzzy,
             st.auto_check_updates,
             pm.layout,
@@ -442,6 +450,8 @@ unsafe fn show_tray_menu(owner: HWND, state: &TrayState, pt: POINT) -> usize {
             append_checked(sub_fuzzy, fuzzy.c_ch, CMD_FUZZY_C_CH, w!("c ↔ ch"));
             append_checked(sub_fuzzy, fuzzy.s_sh, CMD_FUZZY_S_SH, w!("s ↔ sh"));
             append_checked(sub_fuzzy, fuzzy.n_l, CMD_FUZZY_N_L, w!("n ↔ l"));
+            append_checked(sub_fuzzy, fuzzy.f_h, CMD_FUZZY_F_H, w!("f ↔ h"));
+            append_checked(sub_fuzzy, fuzzy.r_l, CMD_FUZZY_R_L, w!("r ↔ l"));
             append_checked(sub_fuzzy, fuzzy.an_ang, CMD_FUZZY_AN_ANG, w!("an ↔ ang"));
             append_checked(sub_fuzzy, fuzzy.en_eng, CMD_FUZZY_EN_ENG, w!("en ↔ eng"));
             append_checked(sub_fuzzy, fuzzy.in_ing, CMD_FUZZY_IN_ING, w!("in ↔ ing"));
@@ -459,7 +469,19 @@ unsafe fn show_tray_menu(owner: HWND, state: &TrayState, pt: POINT) -> usize {
             root,
             smart_punct,
             CMD_SMART_PUNCT,
-            w!("Smart Chinese Punctuation"),
+            w!("Smart Chinese Punctuation (Ctrl+.)"),
+        );
+        append_checked(
+            root,
+            shift_toggle,
+            CMD_SHIFT_TOGGLE,
+            w!("Shift Tap Toggles 中/英"),
+        );
+        append_checked(
+            root,
+            default_en_in_code,
+            CMD_DEFAULT_EN_CODE,
+            w!("Default English in Code/Terminals"),
         );
 
         let _ = AppendMenuW(root, MF_SEPARATOR, 0, PCWSTR::null());
@@ -490,13 +512,15 @@ unsafe fn show_tray_menu(owner: HWND, state: &TrayState, pt: POINT) -> usize {
 }
 
 fn persist_settings(state: &TrayState) {
-    let mut st = state.shared.lock().unwrap();
-    let pm = state.popup_model.lock().unwrap();
+    let mut st = lock_or_recover(&state.shared);
+    let pm = lock_or_recover(&state.popup_model);
     let json = serialize_settings_json(
         &st.engine,
         &pm,
         st.auto_check_updates,
         st.last_notified_version.as_deref(),
+        st.shift_toggle,
+        st.default_en_in_code,
     );
     drop(pm);
     if let Some(parent) = st.settings_path.parent() {
@@ -515,109 +539,122 @@ fn handle_tray_command(hwnd: HWND, main_hwnd: HWND, state: &TrayState, cmd: usiz
 
     match cmd {
         CMD_SCRIPT_SIMPLIFIED => {
-            state.shared.lock().unwrap().engine.config.decoder.script_mode = ScriptMode::Simplified;
+            lock_or_recover(&state.shared).engine.config.decoder.script_mode = ScriptMode::Simplified;
         }
         CMD_SCRIPT_TRADITIONAL => {
-            state.shared.lock().unwrap().engine.config.decoder.script_mode = ScriptMode::Traditional;
+            lock_or_recover(&state.shared).engine.config.decoder.script_mode = ScriptMode::Traditional;
         }
         CMD_SCRIPT_BOTH => {
-            state.shared.lock().unwrap().engine.config.decoder.script_mode = ScriptMode::Both;
+            lock_or_recover(&state.shared).engine.config.decoder.script_mode = ScriptMode::Both;
         }
         CMD_PRED_TOGGLE => {
-            let mut st = state.shared.lock().unwrap();
+            let mut st = lock_or_recover(&state.shared);
             st.engine.config.prediction.enabled = !st.engine.config.prediction.enabled;
         }
         CMD_PRED_CONSERVATIVE => {
-            let mut st = state.shared.lock().unwrap();
+            let mut st = lock_or_recover(&state.shared);
             st.engine.config.prediction.enabled = true;
             st.engine.config.prediction.sensitivity = PredictionSensitivity::Conservative;
         }
         CMD_PRED_BALANCED => {
-            let mut st = state.shared.lock().unwrap();
+            let mut st = lock_or_recover(&state.shared);
             st.engine.config.prediction.enabled = true;
             st.engine.config.prediction.sensitivity = PredictionSensitivity::Balanced;
         }
         CMD_PRED_AGGRESSIVE => {
-            let mut st = state.shared.lock().unwrap();
+            let mut st = lock_or_recover(&state.shared);
             st.engine.config.prediction.enabled = true;
             st.engine.config.prediction.sensitivity = PredictionSensitivity::Aggressive;
         }
         CMD_LAYOUT_HORIZONTAL => {
-            state.popup_model.lock().unwrap().layout = PopupLayout::Horizontal;
+            lock_or_recover(&state.popup_model).layout = PopupLayout::Horizontal;
             changed_ui = true;
         }
         CMD_LAYOUT_VERTICAL => {
-            state.popup_model.lock().unwrap().layout = PopupLayout::Vertical;
+            lock_or_recover(&state.popup_model).layout = PopupLayout::Vertical;
             changed_ui = true;
         }
         CMD_THEME_AUTO => {
-            state.popup_model.lock().unwrap().theme = PopupTheme::Auto;
+            lock_or_recover(&state.popup_model).theme = PopupTheme::Auto;
             changed_ui = true;
         }
         CMD_THEME_DARK => {
-            state.popup_model.lock().unwrap().theme = PopupTheme::Dark;
+            lock_or_recover(&state.popup_model).theme = PopupTheme::Dark;
             changed_ui = true;
         }
         CMD_THEME_LIGHT => {
-            state.popup_model.lock().unwrap().theme = PopupTheme::Light;
+            lock_or_recover(&state.popup_model).theme = PopupTheme::Light;
             changed_ui = true;
         }
         CMD_FONT_SMALL => {
-            state.popup_model.lock().unwrap().font_size = PopupFontSize::Small;
+            lock_or_recover(&state.popup_model).font_size = PopupFontSize::Small;
             changed_ui = true;
         }
         CMD_FONT_MEDIUM => {
-            state.popup_model.lock().unwrap().font_size = PopupFontSize::Medium;
+            lock_or_recover(&state.popup_model).font_size = PopupFontSize::Medium;
             changed_ui = true;
         }
         CMD_FONT_LARGE => {
-            state.popup_model.lock().unwrap().font_size = PopupFontSize::Large;
+            lock_or_recover(&state.popup_model).font_size = PopupFontSize::Large;
             changed_ui = true;
         }
         CMD_FUZZY_Z_ZH => {
-            let mut st = state.shared.lock().unwrap();
+            let mut st = lock_or_recover(&state.shared);
             st.engine.config.decoder.fuzzy.z_zh = !st.engine.config.decoder.fuzzy.z_zh;
         }
         CMD_FUZZY_C_CH => {
-            let mut st = state.shared.lock().unwrap();
+            let mut st = lock_or_recover(&state.shared);
             st.engine.config.decoder.fuzzy.c_ch = !st.engine.config.decoder.fuzzy.c_ch;
         }
         CMD_FUZZY_S_SH => {
-            let mut st = state.shared.lock().unwrap();
+            let mut st = lock_or_recover(&state.shared);
             st.engine.config.decoder.fuzzy.s_sh = !st.engine.config.decoder.fuzzy.s_sh;
         }
         CMD_FUZZY_N_L => {
-            let mut st = state.shared.lock().unwrap();
+            let mut st = lock_or_recover(&state.shared);
             st.engine.config.decoder.fuzzy.n_l = !st.engine.config.decoder.fuzzy.n_l;
         }
+        CMD_FUZZY_F_H => {
+            let mut st = lock_or_recover(&state.shared);
+            st.engine.config.decoder.fuzzy.f_h = !st.engine.config.decoder.fuzzy.f_h;
+        }
+        CMD_FUZZY_R_L => {
+            let mut st = lock_or_recover(&state.shared);
+            st.engine.config.decoder.fuzzy.r_l = !st.engine.config.decoder.fuzzy.r_l;
+        }
         CMD_FUZZY_AN_ANG => {
-            let mut st = state.shared.lock().unwrap();
+            let mut st = lock_or_recover(&state.shared);
             st.engine.config.decoder.fuzzy.an_ang = !st.engine.config.decoder.fuzzy.an_ang;
         }
         CMD_FUZZY_EN_ENG => {
-            let mut st = state.shared.lock().unwrap();
+            let mut st = lock_or_recover(&state.shared);
             st.engine.config.decoder.fuzzy.en_eng = !st.engine.config.decoder.fuzzy.en_eng;
         }
         CMD_FUZZY_IN_ING => {
-            let mut st = state.shared.lock().unwrap();
+            let mut st = lock_or_recover(&state.shared);
             st.engine.config.decoder.fuzzy.in_ing = !st.engine.config.decoder.fuzzy.in_ing;
         }
         CMD_SMART_SPACING => {
-            let mut st = state.shared.lock().unwrap();
+            let mut st = lock_or_recover(&state.shared);
             let next = !st.engine.config.decoder.smart_spacing;
             st.engine.config.decoder.smart_spacing = next;
             st.engine.config.prediction.smart_spacing = next;
         }
         CMD_SMART_PUNCT => {
-            let mut st = state.shared.lock().unwrap();
+            let mut st = lock_or_recover(&state.shared);
             st.engine.config.smart_punctuation = !st.engine.config.smart_punctuation;
+        }
+        CMD_SHIFT_TOGGLE => {
+            let mut st = lock_or_recover(&state.shared);
+            st.shift_toggle = !st.shift_toggle;
+        }
+        CMD_DEFAULT_EN_CODE => {
+            let mut st = lock_or_recover(&state.shared);
+            st.default_en_in_code = !st.default_en_in_code;
         }
         CMD_OPEN_DATA_DIR => {
             changed_settings = false;
-            let dir = state
-                .shared
-                .lock()
-                .unwrap()
+            let dir = lock_or_recover(&state.shared)
                 .settings_path
                 .parent()
                 .map(|p| p.to_path_buf());
@@ -637,7 +674,7 @@ fn handle_tray_command(hwnd: HWND, main_hwnd: HWND, state: &TrayState, cmd: usiz
                 )
             };
             if answer == IDYES {
-                let mut st = state.shared.lock().unwrap();
+                let mut st = lock_or_recover(&state.shared);
                 st.engine.memory = PersonalMemory::default();
                 if let Some(parent) = st.memory_path.parent() {
                     let _ = std::fs::create_dir_all(parent);
@@ -659,7 +696,7 @@ fn handle_tray_command(hwnd: HWND, main_hwnd: HWND, state: &TrayState, cmd: usiz
         }
         CMD_UPDATE_AUTO_TOGGLE => {
             let next = {
-                let mut st = state.shared.lock().unwrap();
+                let mut st = lock_or_recover(&state.shared);
                 st.auto_check_updates = !st.auto_check_updates;
                 st.auto_check_updates
             };
@@ -711,13 +748,13 @@ unsafe extern "system" fn tray_wnd_proc(
         }
         WM_TRAY_UPDATE_EVENT => {
             let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const TrayState;
-            if !ptr.is_null() {
-                let state = unsafe { &*ptr };
-                // Background checks (`wparam == 1`) stay completely silent; updates appear cleanly
-                // at the top of the `中`/`英` right-click menu. Manual checks (`wparam == 2`) show
-                // an immediate status dialog.
-                if wparam.0 == 2 {
-                    match state.updater.state() {
+            if !ptr.is_null() && wparam.0 == 2 {
+                let updater = unsafe { (*ptr).updater.clone() };
+                // Run modal MessageBoxW on a worker thread so it NEVER stalls the main daemon
+                // message pump that paints the candidate popup!
+                let _ = thread::Builder::new()
+                    .name("yelu-update-dialog".into())
+                    .spawn(move || match updater.state() {
                         UpdateState::Available(avail) => {
                             let kind = if avail.kind == UpdateKind::Patch {
                                 "patch"
@@ -739,14 +776,14 @@ unsafe extern "system" fn tray_wnd_proc(
                             let bw = to_wide_z(&body);
                             let answer = unsafe {
                                 MessageBoxW(
-                                    hwnd,
+                                    None,
                                     PCWSTR(bw.as_ptr()),
                                     w!("夜录 (Yelu) Update"),
                                     MB_YESNO | MB_ICONINFORMATION,
                                 )
                             };
                             if answer == IDYES {
-                                state.updater.download_and_install_async();
+                                updater.download_and_install_async();
                             }
                         }
                         UpdateState::UpToDate => {
@@ -755,7 +792,7 @@ unsafe extern "system" fn tray_wnd_proc(
                             ));
                             unsafe {
                                 MessageBoxW(
-                                    hwnd,
+                                    None,
                                     PCWSTR(body.as_ptr()),
                                     w!("夜录 (Yelu)"),
                                     MB_OK | MB_ICONINFORMATION,
@@ -766,7 +803,7 @@ unsafe extern "system" fn tray_wnd_proc(
                             let body = to_wide_z(&format!("Update error: {err}"));
                             unsafe {
                                 MessageBoxW(
-                                    hwnd,
+                                    None,
                                     PCWSTR(body.as_ptr()),
                                     w!("夜录 (Yelu) Update"),
                                     MB_OK | MB_ICONWARNING,
@@ -774,8 +811,7 @@ unsafe extern "system" fn tray_wnd_proc(
                             }
                         }
                         _ => {}
-                    }
-                }
+                    });
             }
             LRESULT(0)
         }
