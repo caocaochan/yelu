@@ -9,7 +9,7 @@
 
 #define MyAppName "Yelu"
 #define MyAppDisplayName "夜录 (Yelu)"
-#define MyAppVersion "0.6.0"
+#define MyAppVersion "0.6.1"
 #define MyAppPublisher "Yelu"
 
 [Setup]
@@ -18,6 +18,7 @@ AppName={#MyAppDisplayName}
 AppVersion={#MyAppVersion}
 AppPublisher={#MyAppPublisher}
 DefaultDirName={autopf}\{#MyAppName}
+UsePreviousAppDir=no
 DefaultGroupName={#MyAppDisplayName}
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible

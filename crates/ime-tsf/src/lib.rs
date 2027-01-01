@@ -34,18 +34,18 @@ use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, GetKeyboardState, ToUnicode};
 use windows::Win32::UI::TextServices::{
     GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION, GUID_COMPARTMENT_KEYBOARD_OPENCLOSE,
-    GUID_LBI_INPUTMODE, ITfCompartmentMgr, ITfComposition, ITfCompositionSink,
-    ITfCompositionSink_Impl, ITfContext, ITfContextComposition, ITfDocumentMgr, ITfEditSession,
-    ITfEditSession_Impl, ITfInsertAtSelection, ITfKeyEventSink, ITfKeyEventSink_Impl,
-    ITfKeystrokeMgr, ITfLangBarItem, ITfLangBarItemButton, ITfLangBarItemButton_Impl,
-    ITfLangBarItemMgr, ITfLangBarItemSink, ITfLangBarItem_Impl, ITfMenu, ITfRange, ITfSource,
-    ITfSource_Impl, ITfTextInputProcessorEx, ITfTextInputProcessorEx_Impl,
-    ITfTextInputProcessor_Impl, ITfThreadFocusSink, ITfThreadFocusSink_Impl, ITfThreadMgr,
-    ITfThreadMgrEventSink, ITfThreadMgrEventSink_Impl, INSERT_TEXT_AT_SELECTION_FLAGS,
-    TF_ANCHOR_END, TF_CONVERSIONMODE_ALPHANUMERIC, TF_CONVERSIONMODE_NATIVE, TF_ES_ASYNCDONTCARE,
-    TF_ES_READWRITE, TF_IAS_QUERYONLY, TF_INVALID_COOKIE, TF_LANGBARITEMINFO,
-    TF_LBI_STYLE_BTN_BUTTON, TF_LBI_STYLE_SHOWNINTRAY, TF_LBI_TEXT, TF_LBI_TOOLTIP,
-    TF_MOD_CONTROL, TF_PRESERVEDKEY, TF_SELECTION, TfLBIClick,
+    GUID_LBI_INPUTMODE, ITfCompartment, ITfCompartmentEventSink, ITfCompartmentEventSink_Impl,
+    ITfCompartmentMgr, ITfComposition, ITfCompositionSink, ITfCompositionSink_Impl, ITfContext,
+    ITfContextComposition, ITfDocumentMgr, ITfEditSession, ITfEditSession_Impl,
+    ITfInsertAtSelection, ITfKeyEventSink, ITfKeyEventSink_Impl, ITfKeystrokeMgr, ITfLangBarItem,
+    ITfLangBarItemButton, ITfLangBarItemButton_Impl, ITfLangBarItemMgr, ITfLangBarItemSink,
+    ITfLangBarItem_Impl, ITfMenu, ITfRange, ITfSource, ITfSource_Impl, ITfTextInputProcessorEx,
+    ITfTextInputProcessorEx_Impl, ITfTextInputProcessor_Impl, ITfThreadFocusSink,
+    ITfThreadFocusSink_Impl, ITfThreadMgr, ITfThreadMgrEventSink, ITfThreadMgrEventSink_Impl,
+    INSERT_TEXT_AT_SELECTION_FLAGS, TF_ANCHOR_END, TF_CONVERSIONMODE_ALPHANUMERIC,
+    TF_CONVERSIONMODE_NATIVE, TF_ES_ASYNCDONTCARE, TF_ES_READWRITE, TF_IAS_QUERYONLY,
+    TF_INVALID_COOKIE, TF_LANGBARITEMINFO, TF_LBI_STYLE_BTN_BUTTON, TF_LBI_STYLE_SHOWNINTRAY,
+    TF_LBI_TEXT, TF_LBI_TOOLTIP, TF_MOD_CONTROL, TF_PRESERVEDKEY, TF_SELECTION, TfLBIClick,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetGUIThreadInfo, GUITHREADINFO};
 
@@ -136,6 +136,9 @@ struct TipInner {
     client_id: u32,
     thread_mgr_sink_cookie: u32,
     thread_focus_sink_cookie: u32,
+    openclose_sink_cookie: u32,
+    conv_sink_cookie: u32,
+    updating_compartment: Rc<Cell<bool>>,
     lang_bar_item: Option<ITfLangBarItem>,
     lang_bar_sink: Rc<RefCell<Option<ITfLangBarItemSink>>>,
     composition: Rc<RefCell<Option<ITfComposition>>>,
@@ -174,6 +177,9 @@ impl LingTypeTip {
                 client_id: 0,
                 thread_mgr_sink_cookie: TF_INVALID_COOKIE,
                 thread_focus_sink_cookie: TF_INVALID_COOKIE,
+                openclose_sink_cookie: TF_INVALID_COOKIE,
+                conv_sink_cookie: TF_INVALID_COOKIE,
+                updating_compartment: Rc::new(Cell::new(false)),
                 lang_bar_item: None,
                 lang_bar_sink: Rc::new(RefCell::new(None)),
                 composition: Rc::new(RefCell::new(None)),
@@ -244,20 +250,63 @@ impl LingTypeTip_Impl {
             }
         }
 
-        // Mark keyboard compartment OPEN (1) AND conversion mode NATIVE (Chinese) so Windows 11
-        // recognizes LingType as active in Chinese input mode and never bounces back to English!
+        // Mark keyboard compartment OPEN (1) AND conversion mode NATIVE (Chinese), AND advise
+        // standalone ITfCompartmentEventSink on both so Windows 11's native `Ctrl+Space` (which toggles
+        // GUID_COMPARTMENT_KEYBOARD_OPENCLOSE) seamlessly toggles Chinese <-> English passthrough!
         if let Ok(comp_mgr) = tm.cast::<ITfCompartmentMgr>() {
+            let (en_rc, upd_rc, sink_rc, pipe_rc, sid) = {
+                let inner = self.inner.borrow();
+                (
+                    inner.english_mode.clone(),
+                    inner.updating_compartment.clone(),
+                    inner.lang_bar_sink.clone(),
+                    inner.pipe.clone(),
+                    inner.session_id,
+                )
+            };
+            upd_rc.set(true);
             if let Ok(comp) = unsafe { comp_mgr.GetCompartment(&GUID_COMPARTMENT_KEYBOARD_OPENCLOSE) }
             {
                 let var = windows::core::VARIANT::from(1i32);
                 let _ = unsafe { comp.SetValue(tid, &var) };
+                if let Ok(src) = comp.cast::<ITfSource>() {
+                    let csink: ITfCompartmentEventSink = CompartmentSink::new(
+                        comp.clone(),
+                        true,
+                        en_rc.clone(),
+                        upd_rc.clone(),
+                        sink_rc.clone(),
+                        pipe_rc.clone(),
+                        sid,
+                    )
+                    .into();
+                    if let Ok(c) = unsafe { src.AdviseSink(&ITfCompartmentEventSink::IID, &csink) } {
+                        self.inner.borrow_mut().openclose_sink_cookie = c;
+                    }
+                }
             }
             if let Ok(conv) =
                 unsafe { comp_mgr.GetCompartment(&GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION) }
             {
                 let var = windows::core::VARIANT::from(TF_CONVERSIONMODE_NATIVE as i32);
                 let _ = unsafe { conv.SetValue(tid, &var) };
+                if let Ok(src) = conv.cast::<ITfSource>() {
+                    let csink: ITfCompartmentEventSink = CompartmentSink::new(
+                        conv.clone(),
+                        false,
+                        en_rc,
+                        upd_rc.clone(),
+                        sink_rc,
+                        pipe_rc,
+                        sid,
+                    )
+                    .into();
+                    if let Ok(c) = unsafe { src.AdviseSink(&ITfCompartmentEventSink::IID, &csink) } {
+                        self.inner.borrow_mut().conv_sink_cookie = c;
+                    }
+                }
             }
+            upd_rc.set(false);
         }
 
         // Notify daemon of host process
@@ -308,21 +357,19 @@ impl LingTypeTip_Impl {
         let _ = unsafe { ctx.RequestEditSession(cid, &session, TF_ES_ASYNCDONTCARE | TF_ES_READWRITE) };
     }
 
-    /// Toggle between Chinese IME active (`中`) and English full-passthrough mode (`英`)
-    /// while keeping LingType selected as the active Windows IME.
-    fn toggle_english_mode(&self, pic: Option<&ITfContext>) {
-        let (now_english, tm_opt, tid, had_comp, pipe_rc, sid, sink_rc) = {
+    /// Set Chinese (`false`) vs English passthrough (`true`) mode, updating both TSF compartments,
+    /// clearing any active composition/popup when turning IME off, and refreshing the taskbar `中`/`英` icon.
+    fn apply_english_mode(&self, now_english: bool, pic: Option<&ITfContext>, write_compartments: bool) {
+        let (tm_opt, tid, had_comp, pipe_rc, sid, sink_rc) = {
             let mut inner = self.inner.borrow_mut();
-            let next = !inner.english_mode.get();
-            inner.english_mode.set(next);
+            inner.english_mode.set(now_english);
             let had_comp = inner.is_composing || inner.composition.borrow().is_some();
-            if next {
+            if now_english {
                 inner.is_composing = false;
                 inner.in_prediction_mode = false;
                 inner.last_committed_cjk = false;
             }
             (
-                next,
                 inner.thread_mgr.clone(),
                 inner.client_id,
                 had_comp,
@@ -344,19 +391,30 @@ impl LingTypeTip_Impl {
                 .send(&ClientRequest::ResetSession { session_id: sid });
         }
 
-        // Sync Windows TSF conversion mode compartment (NATIVE <-> ALPHANUMERIC)
-        if let Some(tm) = tm_opt {
-            if let Ok(comp_mgr) = tm.cast::<ITfCompartmentMgr>() {
-                if let Ok(conv) = unsafe {
-                    comp_mgr.GetCompartment(&GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION)
-                } {
-                    let mode = if now_english {
-                        TF_CONVERSIONMODE_ALPHANUMERIC as i32
-                    } else {
-                        TF_CONVERSIONMODE_NATIVE as i32
-                    };
-                    let var = windows::core::VARIANT::from(mode);
-                    let _ = unsafe { conv.SetValue(tid, &var) };
+        // Sync Windows TSF OPENCLOSE + CONVERSION compartments (guarded against OnChange re-entrancy!)
+        if write_compartments {
+            if let Some(tm) = tm_opt {
+                if let Ok(comp_mgr) = tm.cast::<ITfCompartmentMgr>() {
+                    let upd = self.inner.borrow().updating_compartment.clone();
+                    upd.set(true);
+                    if let Ok(open_comp) =
+                        unsafe { comp_mgr.GetCompartment(&GUID_COMPARTMENT_KEYBOARD_OPENCLOSE) }
+                    {
+                        let var = windows::core::VARIANT::from(i32::from(!now_english));
+                        let _ = unsafe { open_comp.SetValue(tid, &var) };
+                    }
+                    if let Ok(conv) = unsafe {
+                        comp_mgr.GetCompartment(&GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION)
+                    } {
+                        let mode = if now_english {
+                            TF_CONVERSIONMODE_ALPHANUMERIC as i32
+                        } else {
+                            TF_CONVERSIONMODE_NATIVE as i32
+                        };
+                        let var = windows::core::VARIANT::from(mode);
+                        let _ = unsafe { conv.SetValue(tid, &var) };
+                    }
+                    upd.set(false);
                 }
             }
         }
@@ -366,9 +424,42 @@ impl LingTypeTip_Impl {
             let _ = unsafe { sink.OnUpdate(TF_LBI_TEXT | TF_LBI_TOOLTIP) };
         }
         trace_log(&format!(
-            "Ctrl+Space toggled english_mode={now_english} ({})",
+            "Mode switched: english_mode={now_english} ({})",
             if now_english { "英" } else { "中" }
         ));
+    }
+
+    fn toggle_english_mode(&self, pic: Option<&ITfContext>) {
+        let next = !self.inner.borrow().english_mode.get();
+        self.apply_english_mode(next, pic, true);
+    }
+
+    /// Read live English passthrough state — respects both our local flag (toggled by direct
+    /// `Ctrl+Space` or taskbar click) AND Windows CTF `GUID_COMPARTMENT_KEYBOARD_OPENCLOSE == 0`!
+    fn effective_english_mode(&self) -> bool {
+        let (local_en, tm_opt) = {
+            let inner = self.inner.borrow();
+            (inner.english_mode.get(), inner.thread_mgr.clone())
+        };
+        if local_en {
+            return true;
+        }
+        if let Some(tm) = tm_opt {
+            if let Ok(cm) = tm.cast::<ITfCompartmentMgr>() {
+                if let Ok(comp) = unsafe { cm.GetCompartment(&GUID_COMPARTMENT_KEYBOARD_OPENCLOSE) }
+                {
+                    if let Ok(val) = unsafe { comp.GetValue() } {
+                        if let Ok(open_i32) = i32::try_from(&val) {
+                            if open_i32 == 0 {
+                                self.apply_english_mode(true, None, false);
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        false
     }
 }
 
@@ -379,22 +470,56 @@ impl ITfTextInputProcessor_Impl for LingTypeTip_Impl {
 
     fn Deactivate(&self) -> windows::core::Result<()> {
         trace_log("Deactivate()");
-        let (tm, tid, cookie, fcookie, lb_item, pipe_rc, sid) = {
+        let (tm, tid, cookie, fcookie, oc_cookie, cv_cookie, lb_item, pipe_rc, sid) = {
             let mut inner = self.inner.borrow_mut();
             let tm = inner.thread_mgr.take();
             let tid = inner.client_id;
             let cookie = inner.thread_mgr_sink_cookie;
             let fcookie = inner.thread_focus_sink_cookie;
+            let oc_cookie = inner.openclose_sink_cookie;
+            let cv_cookie = inner.conv_sink_cookie;
             let lb_item = inner.lang_bar_item.take();
             inner.thread_mgr_sink_cookie = TF_INVALID_COOKIE;
             inner.thread_focus_sink_cookie = TF_INVALID_COOKIE;
+            inner.openclose_sink_cookie = TF_INVALID_COOKIE;
+            inner.conv_sink_cookie = TF_INVALID_COOKIE;
             inner.is_composing = false;
             inner.in_prediction_mode = false;
             inner.last_committed_cjk = false;
             *inner.composition.borrow_mut() = None;
-            (tm, tid, cookie, fcookie, lb_item, inner.pipe.clone(), inner.session_id)
+            (
+                tm,
+                tid,
+                cookie,
+                fcookie,
+                oc_cookie,
+                cv_cookie,
+                lb_item,
+                inner.pipe.clone(),
+                inner.session_id,
+            )
         };
         if let Some(tm) = tm {
+            if let Ok(comp_mgr) = tm.cast::<ITfCompartmentMgr>() {
+                if oc_cookie != TF_INVALID_COOKIE {
+                    if let Ok(comp) =
+                        unsafe { comp_mgr.GetCompartment(&GUID_COMPARTMENT_KEYBOARD_OPENCLOSE) }
+                    {
+                        if let Ok(src) = comp.cast::<ITfSource>() {
+                            let _ = unsafe { src.UnadviseSink(oc_cookie) };
+                        }
+                    }
+                }
+                if cv_cookie != TF_INVALID_COOKIE {
+                    if let Ok(conv) = unsafe {
+                        comp_mgr.GetCompartment(&GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION)
+                    } {
+                        if let Ok(src) = conv.cast::<ITfSource>() {
+                            let _ = unsafe { src.UnadviseSink(cv_cookie) };
+                        }
+                    }
+                }
+            }
             if let Some(item) = lb_item {
                 if let Ok(lb_mgr) = tm.cast::<ITfLangBarItemMgr>() {
                     let _ = unsafe { lb_mgr.RemoveItem(&item) };
@@ -523,10 +648,10 @@ impl ITfKeyEventSink_Impl for LingTypeTip_Impl {
 
         let (modifiers, win_down) = current_modifiers();
         let ch = vk_to_char(vk, lparam);
-        let (english_mode, is_composing, in_pred, last_cjk, pipe_rc, sid) = {
+        let english_mode = self.effective_english_mode();
+        let (is_composing, in_pred, last_cjk, pipe_rc, sid) = {
             let inner = self.inner.borrow();
             (
-                inner.english_mode.get(),
                 inner.is_composing,
                 inner.in_prediction_mode,
                 inner.last_committed_cjk,
@@ -590,7 +715,7 @@ impl ITfKeyEventSink_Impl for LingTypeTip_Impl {
         }
 
         // In English passthrough mode, let EVERY key go straight to the host app untouched!
-        if self.inner.borrow().english_mode.get() {
+        if self.effective_english_mode() {
             return Ok(BOOL(0));
         }
 
@@ -689,6 +814,82 @@ impl ITfCompositionSink_Impl for LingTypeTip_Impl {
         let _ = pipe_rc
             .borrow_mut()
             .send(&ClientRequest::ResetSession { session_id: sid });
+        Ok(())
+    }
+}
+
+/// Standalone single-interface COM sink for `ITfCompartmentEventSink` so Windows 11 `ctfmon.exe`
+/// compartment changes (like `Ctrl+Space` toggling `GUID_COMPARTMENT_KEYBOARD_OPENCLOSE`) stay
+/// 100% in sync on both x64 and 32-bit WoW64 without multi-interface thunk issues.
+#[implement(ITfCompartmentEventSink)]
+struct CompartmentSink {
+    comp: ITfCompartment,
+    is_openclose: bool,
+    english_mode: Rc<Cell<bool>>,
+    updating_compartment: Rc<Cell<bool>>,
+    lang_bar_sink: Rc<RefCell<Option<ITfLangBarItemSink>>>,
+    pipe: Rc<RefCell<PipeClient>>,
+    session_id: u64,
+}
+
+impl CompartmentSink {
+    fn new(
+        comp: ITfCompartment,
+        is_openclose: bool,
+        english_mode: Rc<Cell<bool>>,
+        updating_compartment: Rc<Cell<bool>>,
+        lang_bar_sink: Rc<RefCell<Option<ITfLangBarItemSink>>>,
+        pipe: Rc<RefCell<PipeClient>>,
+        session_id: u64,
+    ) -> Self {
+        LIVE_OBJECTS.fetch_add(1, Ordering::AcqRel);
+        Self {
+            comp,
+            is_openclose,
+            english_mode,
+            updating_compartment,
+            lang_bar_sink,
+            pipe,
+            session_id,
+        }
+    }
+}
+
+impl Drop for CompartmentSink {
+    fn drop(&mut self) {
+        LIVE_OBJECTS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl ITfCompartmentEventSink_Impl for CompartmentSink_Impl {
+    fn OnChange(&self, _rguid: *const GUID) -> windows::core::Result<()> {
+        if self.updating_compartment.get() {
+            return Ok(());
+        }
+        if let Ok(val) = unsafe { self.comp.GetValue() } {
+            if let Ok(v) = i32::try_from(&val) {
+                let now_en = if self.is_openclose {
+                    v == 0
+                } else {
+                    (v as u32 & TF_CONVERSIONMODE_NATIVE) == 0
+                };
+                if now_en != self.english_mode.get() {
+                    self.english_mode.set(now_en);
+                    if now_en {
+                        let _ = self.pipe.borrow_mut().send(&ClientRequest::ResetSession {
+                            session_id: self.session_id,
+                        });
+                    }
+                    if let Some(ref sink) = *self.lang_bar_sink.borrow() {
+                        let _ = unsafe { sink.OnUpdate(TF_LBI_TEXT | TF_LBI_TOOLTIP) };
+                    }
+                    trace_log(&format!(
+                        "Compartment {} changed -> val={v} (english_mode={now_en})",
+                        if self.is_openclose { "OPENCLOSE" } else { "CONVERSION" }
+                    ));
+                }
+            }
+        }
         Ok(())
     }
 }

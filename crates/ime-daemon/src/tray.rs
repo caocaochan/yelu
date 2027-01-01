@@ -17,14 +17,15 @@ use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
-    GetCursorPos, GetSystemMetrics, GetWindowLongPtrW, LoadIconW, LoadImageW, MessageBoxW,
-    PostMessageW, PostQuitMessage, RegisterClassExW, SetForegroundWindow, SetWindowLongPtrW,
-    TrackPopupMenu, CREATESTRUCTW, GWLP_USERDATA, HICON, HMENU, IDI_APPLICATION, IDYES,
-    IMAGE_ICON, LR_DEFAULTCOLOR, MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO, MENU_ITEM_FLAGS,
-    MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, SM_CXSMICON,
-    SM_CYSMICON, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_COMMAND, WM_CREATE, WM_LBUTTONUP,
-    WM_NULL, WM_RBUTTONUP, WNDCLASSEXW,
+    AppendMenuW, ChangeWindowMessageFilterEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+    DestroyIcon, DestroyMenu, GetCursorPos, GetSystemMetrics, GetWindowLongPtrW, LoadIconW,
+    LoadImageW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW,
+    RegisterWindowMessageW, SetForegroundWindow, SetWindowLongPtrW, TrackPopupMenu, CREATESTRUCTW,
+    GWLP_USERDATA, HICON, HMENU, IDI_APPLICATION, IDYES, IMAGE_ICON, LR_DEFAULTCOLOR,
+    MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO, MENU_ITEM_FLAGS, MF_CHECKED, MF_GRAYED, MF_POPUP,
+    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSGFLT_ALLOW, SM_CXSMICON, SM_CYSMICON,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP, WM_COMMAND, WM_CONTEXTMENU,
+    WM_CREATE, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSEXW,
 };
 
 use crate::pipe_server::{serialize_settings_json, SharedDaemonState};
@@ -70,6 +71,8 @@ struct TrayState {
     shared: Arc<Mutex<SharedDaemonState>>,
     popup_model: Arc<Mutex<PopupModel>>,
     notify_ui: Arc<dyn Fn() + Send + Sync>,
+    wm_taskbar_created: u32,
+    nid: std::cell::RefCell<Option<NOTIFYICONDATAW>>,
 }
 
 pub struct TrayIcon {
@@ -98,10 +101,13 @@ impl TrayIcon {
             RegisterClassExW(&wc);
         }
 
+        let wm_taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
         let state_ptr = Box::into_raw(Box::new(TrayState {
             shared,
             popup_model,
             notify_ui,
+            wm_taskbar_created,
+            nid: std::cell::RefCell::new(None),
         }));
 
         let hwnd = unsafe {
@@ -120,6 +126,15 @@ impl TrayIcon {
                 Some(state_ptr as *const _),
             )?
         };
+
+        // Allow tray callback messages from Medium-integrity explorer.exe even if ime-daemon.exe
+        // happens to run at High integrity (prevents Windows UIPI from silently dropping clicks!).
+        unsafe {
+            let _ = ChangeWindowMessageFilterEx(hwnd, WM_TRAY_ICON, MSGFLT_ALLOW, None);
+            if wm_taskbar_created != 0 {
+                let _ = ChangeWindowMessageFilterEx(hwnd, wm_taskbar_created, MSGFLT_ALLOW, None);
+            }
+        }
 
         // Load our embedded multi-size Crescent Keycap icon (resource ID 1) at crisp HiDPI tray size!
         let (hicon, owns_icon) = unsafe {
@@ -152,6 +167,7 @@ impl TrayIcon {
             *dst = ch;
         }
         unsafe {
+            *(*state_ptr).nid.borrow_mut() = Some(nid);
             let _ = Shell_NotifyIconW(NIM_ADD, &nid);
         }
         Ok(Self {
@@ -218,7 +234,7 @@ unsafe fn show_tray_menu(hwnd: HWND, state: &TrayState) {
     };
 
     unsafe {
-        let _ = AppendMenuW(root, MF_STRING | MF_GRAYED, 0, w!("夜录 (Yelu) v0.6.0"));
+        let _ = AppendMenuW(root, MF_STRING | MF_GRAYED, 0, w!("夜录 (Yelu) v0.6.1"));
         let _ = AppendMenuW(root, MF_SEPARATOR, 0, PCWSTR::null());
 
         // 1) Character Set submenu
@@ -372,7 +388,7 @@ unsafe fn show_tray_menu(hwnd: HWND, state: &TrayState) {
         let _ = SetForegroundWindow(hwnd);
         let _ = TrackPopupMenu(
             root,
-            TPM_BOTTOMALIGN | TPM_LEFTALIGN,
+            TPM_BOTTOMALIGN | TPM_LEFTALIGN | TPM_RIGHTBUTTON,
             pt.x,
             pt.y,
             0,
@@ -570,8 +586,11 @@ unsafe extern "system" fn tray_wnd_proc(
             LRESULT(0)
         }
         WM_TRAY_ICON => {
-            let mouse_msg = lparam.0 as u32;
-            if mouse_msg == WM_RBUTTONUP || mouse_msg == WM_LBUTTONUP {
+            let mouse_msg = (lparam.0 & 0xFFFF) as u32;
+            if mouse_msg == WM_RBUTTONUP
+                || mouse_msg == WM_LBUTTONUP
+                || mouse_msg == WM_CONTEXTMENU
+            {
                 let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const TrayState;
                 if !ptr.is_null() {
                     unsafe { show_tray_menu(hwnd, &*ptr) };
@@ -587,6 +606,20 @@ unsafe extern "system" fn tray_wnd_proc(
             }
             LRESULT(0)
         }
-        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        _ => {
+            let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const TrayState;
+            if !ptr.is_null() {
+                let state = unsafe { &*ptr };
+                if state.wm_taskbar_created != 0 && msg == state.wm_taskbar_created {
+                    if let Some(nid) = *state.nid.borrow() {
+                        unsafe {
+                            let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+                        }
+                    }
+                    return LRESULT(0);
+                }
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
     }
 }

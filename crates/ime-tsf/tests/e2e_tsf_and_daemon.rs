@@ -462,7 +462,25 @@ fn e2e_daemon_and_tsf_com() {
             assert_eq!(i32::try_from(&conv_zh).unwrap_or(-1), 1, "Chinese mode must restore NATIVE (1)");
             drop(conv_en);
             drop(conv_zh);
-            println!("[32/64] Keys + Ctrl+Space toggle OK! Calling Deactivate...");
+
+            // Simulate Windows 11 ctfmon.exe toggling GUID_COMPARTMENT_KEYBOARD_OPENCLOSE directly on Ctrl+Space!
+            let open_comp = cm.GetCompartment(&GUID_COMPARTMENT_KEYBOARD_OPENCLOSE).unwrap();
+            let v0 = windows::core::VARIANT::from(0i32);
+            open_comp.SetValue(tid, &v0).expect("SetValue OPENCLOSE=0");
+            assert!(
+                !key_sink.OnTestKeyDown(None, WPARAM(0x57), LPARAM(0)).unwrap().as_bool(),
+                "When Windows CTF sets OPENCLOSE=0, 'W' MUST pass through untouched!"
+            );
+            let v1 = windows::core::VARIANT::from(1i32);
+            open_comp.SetValue(tid, &v1).expect("SetValue OPENCLOSE=1");
+            assert!(
+                key_sink.OnTestKeyDown(None, WPARAM(0x57), LPARAM(0)).unwrap().as_bool(),
+                "When Windows CTF restores OPENCLOSE=1, 'W' MUST be eaten again!"
+            );
+            drop(v0);
+            drop(v1);
+            drop(open_comp);
+            println!("[32/64] Keys + Ctrl+Space + OPENCLOSE compartment sync OK! Calling Deactivate...");
 
             tip_ex.Deactivate().expect("LingTypeTip::Deactivate");
             println!("[32/64] tip_ex.Deactivate OK! Calling tm.Deactivate...");
