@@ -1,0 +1,569 @@
+//! Mandarin Hanyu Pinyin syllable table, fuzzy-pinyin rules, abbreviated-initial
+//! matching, DAG multi-segmentation, and fast English/code cluster detection.
+
+use std::collections::HashSet;
+use std::sync::OnceLock;
+
+/// Complete standard Mandarin Pinyin syllable set (without tones, using `v` for `ü` where needed).
+pub const VALID_SYLLABLES: &[&str] = &[
+    "a", "ai", "an", "ang", "ao",
+    "ba", "bai", "ban", "bang", "bao", "bei", "ben", "beng", "bi", "bian", "biang", "biao", "bie", "bin", "bing", "bo", "bu",
+    "ca", "cai", "can", "cang", "cao", "ce", "cen", "ceng", "cha", "chai", "chan", "chang", "chao", "che", "chen", "cheng", "chi", "chong", "chou", "chu", "chua", "chuai", "chuan", "chuang", "chui", "chun", "chuo", "ci", "cong", "cou", "cu", "cuan", "cui", "cun", "cuo",
+    "da", "dai", "dan", "dang", "dao", "de", "dei", "den", "deng", "di", "dia", "dian", "diao", "die", "ding", "diu", "dong", "dou", "du", "duan", "dui", "dun", "duo",
+    "e", "ei", "en", "eng", "er",
+    "fa", "fan", "fang", "fei", "fen", "feng", "fiao", "fo", "fou", "fu",
+    "ga", "gai", "gan", "gang", "gao", "ge", "gei", "gen", "geng", "gong", "gou", "gu", "gua", "guai", "guan", "guang", "gui", "gun", "guo",
+    "ha", "hai", "han", "hang", "hao", "he", "hei", "hen", "heng", "hong", "hou", "hu", "hua", "huai", "huan", "huang", "hui", "hun", "huo",
+    "ji", "jia", "jian", "jiang", "jiao", "jie", "jin", "jing", "jiong", "jiu", "ju", "juan", "jue", "jun",
+    "ka", "kai", "kan", "kang", "kao", "ke", "kei", "ken", "keng", "kong", "kou", "ku", "kua", "kuai", "kuan", "kuang", "kui", "kun", "kuo",
+    "la", "lai", "lan", "lang", "lao", "le", "lei", "leng", "li", "lia", "lian", "liang", "liao", "lie", "lin", "ling", "liu", "lo", "long", "lou", "lu", "luan", "lue", "lun", "luo", "lv", "lve",
+    "ma", "mai", "man", "mang", "mao", "me", "mei", "men", "meng", "mi", "mian", "miao", "mie", "min", "ming", "miu", "mo", "mou", "mu",
+    "na", "nai", "nan", "nang", "nao", "ne", "nei", "nen", "neng", "ni", "nian", "niang", "niao", "nie", "nin", "ning", "niu", "nong", "nou", "nu", "nuan", "nue", "nun", "nuo", "nv", "nve",
+    "o", "ou",
+    "pa", "pai", "pan", "pang", "pao", "pei", "pen", "peng", "pi", "pian", "piao", "pie", "pin", "ping", "po", "pou", "pu",
+    "qi", "qia", "qian", "qiang", "qiao", "qie", "qin", "qing", "qiong", "qiu", "qu", "quan", "que", "qun",
+    "ran", "rang", "rao", "re", "ren", "reng", "ri", "rong", "rou", "ru", "rua", "ruan", "rui", "run", "ruo",
+    "sa", "sai", "san", "sang", "sao", "se", "sen", "seng", "sha", "shai", "shan", "shang", "shao", "she", "shei", "shen", "sheng", "shi", "shou", "shu", "shua", "shuai", "shuan", "shuang", "shui", "shun", "shuo", "si", "song", "sou", "su", "suan", "sui", "sun", "suo",
+    "ta", "tai", "tan", "tang", "tao", "te", "tei", "teng", "ti", "tian", "tiao", "tie", "ting", "tong", "tou", "tu", "tuan", "tui", "tun", "tuo",
+    "wa", "wai", "wan", "wang", "wei", "wen", "weng", "wo", "wu",
+    "xi", "xia", "xian", "xiang", "xiao", "xie", "xin", "xing", "xiong", "xiu", "xu", "xuan", "xue", "xun",
+    "ya", "yan", "yang", "yao", "ye", "yi", "yin", "ying", "yo", "yong", "you", "yu", "yuan", "yue", "yun",
+    "za", "zai", "zan", "zang", "zao", "ze", "zei", "zen", "zeng", "zha", "zhai", "zhan", "zhang", "zhao", "zhe", "zhei", "zhen", "zheng", "zhi", "zhong", "zhou", "zhu", "zhua", "zhuai", "zhuan", "zhuang", "zhui", "zhun", "zhuo", "zi", "zong", "zou", "zu", "zuan", "zui", "zun", "zuo",
+];
+
+pub const INITIALS: &[&str] = &[
+    "b", "p", "m", "f", "d", "t", "n", "l", "g", "k", "h", "j", "q", "x",
+    "zh", "ch", "sh", "r", "z", "c", "s", "y", "w",
+];
+
+fn syllable_set() -> &'static HashSet<&'static str> {
+    static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    SET.get_or_init(|| VALID_SYLLABLES.iter().copied().collect())
+}
+
+fn prefix_set() -> &'static HashSet<&'static str> {
+    static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    SET.get_or_init(|| {
+        let mut set = HashSet::new();
+        for &syl in VALID_SYLLABLES {
+            for end in 1..=syl.len() {
+                set.insert(&syl[..end]);
+            }
+        }
+        set
+    })
+}
+
+pub fn is_valid_syllable(s: &str) -> bool {
+    syllable_set().contains(s)
+}
+
+pub fn is_valid_syllable_prefix(s: &str) -> bool {
+    prefix_set().contains(s)
+}
+
+pub fn is_initial(s: &str) -> bool {
+    INITIALS.contains(&s)
+}
+
+/// Extract the phonetic initial of a full pinyin syllable (used for abbreviated indexing).
+/// E.g., `"shuang" -> "sh"`, `"wo" -> "w"`, `"an" -> "a"`.
+pub fn syllable_initial(syl: &str) -> &str {
+    if syl.starts_with("zh") || syl.starts_with("ch") || syl.starts_with("sh") {
+        &syl[..2]
+    } else if !syl.is_empty() {
+        &syl[..1]
+    } else {
+        ""
+    }
+}
+
+/// Single-letter abbreviation key for ultra-compact initial queries (`"shuang" -> 's'`, `"wo" -> 'w'`).
+pub fn syllable_first_char(syl: &str) -> Option<char> {
+    syl.chars().next()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FuzzyConfig {
+    pub z_zh: bool,
+    pub c_ch: bool,
+    pub s_sh: bool,
+    pub n_l: bool,
+    pub an_ang: bool,
+    pub en_eng: bool,
+    pub in_ing: bool,
+}
+
+impl Default for FuzzyConfig {
+    fn default() -> Self {
+        Self {
+            z_zh: false,
+            c_ch: false,
+            s_sh: false,
+            n_l: false,
+            an_ang: false,
+            en_eng: false,
+            in_ing: false,
+        }
+    }
+}
+
+impl FuzzyConfig {
+    /// Expand a syllable into its canonical form plus any enabled fuzzy equivalents.
+    pub fn expand(&self, syl: &str) -> Vec<(String, f32)> {
+        let mut out = vec![(syl.to_string(), 0.0)];
+        let mut candidates: Vec<String> = Vec::new();
+
+        if self.z_zh {
+            if let Some(rest) = syl.strip_prefix("zh") {
+                candidates.push(format!("z{rest}"));
+            } else if let Some(rest) = syl.strip_prefix('z') {
+                candidates.push(format!("zh{rest}"));
+            }
+        }
+        if self.c_ch {
+            if let Some(rest) = syl.strip_prefix("ch") {
+                candidates.push(format!("c{rest}"));
+            } else if let Some(rest) = syl.strip_prefix('c') {
+                candidates.push(format!("ch{rest}"));
+            }
+        }
+        if self.s_sh {
+            if let Some(rest) = syl.strip_prefix("sh") {
+                candidates.push(format!("s{rest}"));
+            } else if let Some(rest) = syl.strip_prefix('s') {
+                candidates.push(format!("sh{rest}"));
+            }
+        }
+        if self.n_l {
+            if let Some(rest) = syl.strip_prefix('n') {
+                candidates.push(format!("l{rest}"));
+            } else if let Some(rest) = syl.strip_prefix('l') {
+                candidates.push(format!("n{rest}"));
+            }
+        }
+        if self.an_ang {
+            if let Some(stem) = syl.strip_suffix("ang") {
+                candidates.push(format!("{stem}an"));
+            } else if let Some(stem) = syl.strip_suffix("an") {
+                candidates.push(format!("{stem}ang"));
+            }
+        }
+        if self.en_eng {
+            if let Some(stem) = syl.strip_suffix("eng") {
+                candidates.push(format!("{stem}en"));
+            } else if let Some(stem) = syl.strip_suffix("en") {
+                candidates.push(format!("{stem}eng"));
+            }
+        }
+        if self.in_ing {
+            if let Some(stem) = syl.strip_suffix("ing") {
+                candidates.push(format!("{stem}in"));
+            } else if let Some(stem) = syl.strip_suffix("in") {
+                candidates.push(format!("{stem}ing"));
+            }
+        }
+
+        for c in candidates {
+            if is_valid_syllable(&c) && !out.iter().any(|(s, _)| s == &c) {
+                out.push((c, -1.2));
+            }
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SyllableKind {
+    Exact,
+    TailPrefix,
+    InitialAbbrev,
+    TypoCorrection,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SyllableEdge {
+    pub start: usize,
+    pub end: usize,
+    pub text: String,
+    pub kind: SyllableKind,
+    /// Log-probability penalty (0.0 for exact full syllable, negative for abbrev/partial).
+    pub cost: f32,
+}
+
+/// Standard QWERTY physical key neighbors for spatial typo correction (`wimen` -> `women`).
+fn qwerty_neighbors(b: u8) -> &'static [u8] {
+    match b {
+        b'q' => b"wa",
+        b'w' => b"qesa",
+        b'e' => b"wsdr",
+        b'r' => b"edft",
+        b't' => b"rfgy",
+        b'y' => b"tghu",
+        b'u' => b"yhji",
+        b'i' => b"ujko",
+        b'o' => b"iklp",
+        b'p' => b"ol",
+        b'a' => b"qwsz",
+        b's' => b"awedxz",
+        b'd' => b"serfcx",
+        b'f' => b"drtgvc",
+        b'g' => b"ftyhbv",
+        b'h' => b"gyujnb",
+        b'j' => b"huikmn",
+        b'k' => b"jiolm",
+        b'l' => b"kop",
+        b'z' => b"asx",
+        b'x' => b"zsdc",
+        b'c' => b"xdfv",
+        b'v' => b"cfgb",
+        b'b' => b"vghn",
+        b'n' => b"bhjm",
+        b'm' => b"njk",
+        _ => b"",
+    }
+}
+
+/// Build a DAG of valid Pinyin syllable edges over a lowercase ASCII buffer.
+/// Supports apostrophe separators (`xi'an`), full syllables, tail prefixes while typing,
+/// initial abbreviations (`sm` -> `s` + `m`), AND spatial/transposition typo correction
+/// (`womne` -> `wo'men`, `shenem` -> `shen'me`, `jinitan` -> `jin'tian`).
+pub fn build_syllable_dag(input: &str) -> Vec<Vec<SyllableEdge>> {
+    let bytes = input.as_bytes();
+    let n = bytes.len();
+    let mut adj: Vec<Vec<SyllableEdge>> = vec![Vec::new(); n + 1];
+
+    for i in 0..n {
+        if bytes[i] == b'\'' {
+            continue;
+        }
+        if !bytes[i].is_ascii_lowercase() {
+            continue;
+        }
+
+        let max_len = (n - i).min(6);
+        let mut found_exact = false;
+
+        for len in (1..=max_len).rev() {
+            let slice = &input[i..i + len];
+            if !slice.bytes().all(|b| b.is_ascii_lowercase()) {
+                continue;
+            }
+            let end = if i + len < n && bytes[i + len] == b'\'' {
+                i + len + 1
+            } else {
+                i + len
+            };
+
+            if is_valid_syllable(slice) {
+                found_exact = true;
+                adj[i].push(SyllableEdge {
+                    start: i,
+                    end,
+                    text: slice.to_string(),
+                    kind: SyllableKind::Exact,
+                    cost: 0.0,
+                });
+            } else if i + len == n && is_valid_syllable_prefix(slice) {
+                let cost = if len == 1 { -1.6 } else { -0.8 };
+                adj[i].push(SyllableEdge {
+                    start: i,
+                    end,
+                    text: slice.to_string(),
+                    kind: SyllableKind::TailPrefix,
+                    cost,
+                });
+            } else if len >= 2 {
+                // 1) Adjacent-letter transposition typo correction (`mne`->`men`, `em`->`me`, `tina`->`tian`, `itan`->`tian`)
+                let mut added_typo = 0usize;
+                let mut buf = slice.as_bytes().to_vec();
+                for k in 0..(len - 1) {
+                    if buf[k] == buf[k + 1] {
+                        continue;
+                    }
+                    buf.swap(k, k + 1);
+                    if let Ok(cand) = std::str::from_utf8(&buf) {
+                        if is_valid_syllable(cand)
+                            && !adj[i].iter().any(|e| e.end == end && e.text == cand)
+                        {
+                            adj[i].push(SyllableEdge {
+                                start: i,
+                                end,
+                                text: cand.to_string(),
+                                kind: SyllableKind::TypoCorrection,
+                                cost: -2.45,
+                            });
+                            added_typo += 1;
+                            if added_typo >= 2 {
+                                break;
+                            }
+                        }
+                    }
+                    buf.swap(k, k + 1);
+                }
+
+                // 2) Spatial QWERTY 1-key neighbor typo correction (`wimen`->`women`, `nihso`->`nihao`)
+                // Only run on spans containing at least one vowel (never hijack consonant-only jianpin like `ls` -> `le`!)
+                let has_vowel = buf.iter().any(|b| matches!(b, b'a' | b'e' | b'i' | b'o' | b'u' | b'y'));
+                if added_typo == 0 && has_vowel && len >= 2 && len <= 5 {
+                    for k in 0..len {
+                        let orig = buf[k];
+                        let mut per_pos = 0usize;
+                        for &nb in qwerty_neighbors(orig) {
+                            buf[k] = nb;
+                            if let Ok(cand) = std::str::from_utf8(&buf) {
+                                if is_valid_syllable(cand)
+                                    && !adj[i].iter().any(|e| e.end == end && e.text == cand)
+                                {
+                                    adj[i].push(SyllableEdge {
+                                        start: i,
+                                        end,
+                                        text: cand.to_string(),
+                                        kind: SyllableKind::TypoCorrection,
+                                        cost: -3.25,
+                                    });
+                                    per_pos += 1;
+                                    if per_pos >= 3 {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        buf[k] = orig;
+                    }
+                }
+            }
+        }
+
+        // Allow 2-char initials (`zh`, `ch`, `sh`) and 1-char initials (`b`..`w`) as abbreviations.
+        if i + 2 <= n {
+            let two = &input[i..i + 2];
+            if matches!(two, "zh" | "ch" | "sh") {
+                let end = if i + 2 < n && bytes[i + 2] == b'\'' {
+                    i + 3
+                } else {
+                    i + 2
+                };
+                adj[i].push(SyllableEdge {
+                    start: i,
+                    end,
+                    text: two.to_string(),
+                    kind: SyllableKind::InitialAbbrev,
+                    cost: -2.2,
+                });
+            }
+        }
+        let one = &input[i..i + 1];
+        if is_initial(one) {
+            let end = if i + 1 < n && bytes[i + 1] == b'\'' {
+                i + 2
+            } else {
+                i + 1
+            };
+            // Slightly steeper penalty if an exact multi-char syllable already started here.
+            let cost = if found_exact { -2.8 } else { -2.0 };
+            adj[i].push(SyllableEdge {
+                start: i,
+                end,
+                text: one.to_string(),
+                kind: SyllableKind::InitialAbbrev,
+                cost,
+            });
+        }
+    }
+
+    adj
+}
+
+/// Fast forward-max-match Pinyin segmentation for displaying clean preedit (`women -> wo'men`).
+pub fn format_preedit(raw: &str) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    if looks_strongly_english_or_code(raw) {
+        return raw.to_string();
+    }
+    let lower = raw.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let n = bytes.len();
+    let mut parts = Vec::new();
+    let mut i = 0;
+
+    while i < n {
+        if bytes[i] == b'\'' {
+            i += 1;
+            continue;
+        }
+        if !bytes[i].is_ascii_lowercase() {
+            let start = i;
+            while i < n && !bytes[i].is_ascii_lowercase() {
+                i += 1;
+            }
+            parts.push(raw[start..i].to_string());
+            continue;
+        }
+
+        let mut matched = None;
+        let max_len = (n - i).min(6);
+        for len in (1..=max_len).rev() {
+            let slice = &lower[i..i + len];
+            if !slice.bytes().all(|b| b.is_ascii_lowercase()) {
+                continue;
+            }
+            if is_valid_syllable(slice) {
+                // Only avoid a greedy syllable split when the remainder cannot start cleanly
+                // (e.g., `jinian` -> `ji'nian` instead of `jin` + invalid `ian`).
+                if len >= 2
+                    && i + len < n
+                    && bytes[i + len].is_ascii_lowercase()
+                    && !is_clean_pinyin_sequence(&lower[i + len..])
+                    && is_valid_syllable(&lower[i..i + len - 1])
+                    && is_clean_pinyin_sequence(&lower[i + len - 1..])
+                {
+                    continue;
+                }
+                matched = Some(len);
+                break;
+            }
+        }
+
+        if let Some(len) = matched {
+            parts.push(raw[i..i + len].to_string());
+            i += len;
+        } else {
+            // Tail prefix or non-pinyin letter
+            let rem = &lower[i..];
+            if is_valid_syllable_prefix(rem) {
+                parts.push(raw[i..].to_string());
+                break;
+            }
+            parts.push(raw[i..i + 1].to_string());
+            i += 1;
+        }
+    }
+
+    parts.join("'")
+}
+
+/// Returns `true` if a raw input span clearly represents English or code rather than Pinyin.
+pub fn looks_strongly_english_or_code(raw: &str) -> bool {
+    if raw.is_empty() {
+        return false;
+    }
+    // Any uppercase letter or code punctuation signals English/identifier immediately.
+    if raw.bytes().any(|b| {
+        b.is_ascii_uppercase() || matches!(b, b'_' | b'-' | b'.' | b'/' | b':' | b'@' | b'#')
+    }) {
+        return true;
+    }
+    let lower = raw.to_ascii_lowercase();
+
+    // If the entire lowercase string cleanly segments into full Mandarin Pinyin syllables,
+    // it is not an impossible-pinyin cluster (English words that happen to collide with
+    // pinyin are still scored cleanly in the joint bilingual lattice).
+    if is_clean_pinyin_sequence(&lower) {
+        return false;
+    }
+
+    // `v` is only legal in pinyin after `l` or `n` (`lv`, `nv`, `lve`, `nve`).
+    for (idx, b) in lower.bytes().enumerate() {
+        if b == b'v' {
+            let prev = idx.checked_sub(1).and_then(|p| lower.as_bytes().get(p)).copied();
+            if !matches!(prev, Some(b'l' | b'n')) {
+                return true;
+            }
+        }
+    }
+
+    const STRICT_NON_PINYIN: &[&str] = &[
+        "th", "str", "spr", "scr", "ck", "ght", "ph", "wh", "wr", "ll", "ss", "tt", "pp", "ff",
+        "mm", "dd", "bb", "cc", "rr", "zz", "ee", "oo", "ea", "oa", "io", "ae", "oe", "eu", "au",
+        "ive", "tion", "ment", "ness", "able", "ight", "ould", "bug", "fix", "git", "var", "let",
+        "pub",
+    ];
+
+    if lower.len() >= 3 {
+        for &pat in STRICT_NON_PINYIN {
+            if lower.contains(pat) {
+                if pat == "io"
+                    && (lower.contains("jiong") || lower.contains("qiong") || lower.contains("xiong"))
+                {
+                    continue;
+                }
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Returns whether a string consists purely of valid full pinyin syllables (no abbrevs needed).
+pub fn is_clean_pinyin_sequence(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    let n = lower.len();
+    if n == 0 {
+        return false;
+    }
+    let mut dp = vec![false; n + 1];
+    dp[0] = true;
+    for i in 0..n {
+        if !dp[i] {
+            continue;
+        }
+        if lower.as_bytes()[i] == b'\'' {
+            dp[i + 1] = true;
+            continue;
+        }
+        for len in 1..=(n - i).min(6) {
+            if is_valid_syllable(&lower[i..i + len]) {
+                dp[i + len] = true;
+            }
+        }
+    }
+    dp[n]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_mandarin_syllables() {
+        assert!(is_valid_syllable("shuang"));
+        assert!(is_valid_syllable("lv"));
+        assert!(is_valid_syllable("ni"));
+        assert!(!is_valid_syllable("the"));
+        assert!(!is_valid_syllable("bug"));
+        assert!(!is_valid_syllable("fix"));
+    }
+
+    #[test]
+    fn builds_dag_with_exact_and_abbrev() {
+        let dag = build_syllable_dag("women");
+        assert!(dag[0].iter().any(|e| e.text == "wo" && e.kind == SyllableKind::Exact));
+        assert!(dag[2].iter().any(|e| e.text == "men" && e.kind == SyllableKind::Exact));
+
+        let abbrev = build_syllable_dag("sm");
+        assert!(abbrev[0].iter().any(|e| e.text == "s" && e.kind == SyllableKind::InitialAbbrev));
+        assert!(abbrev[1].iter().any(|e| e.text == "m" && e.kind == SyllableKind::InitialAbbrev));
+    }
+
+    #[test]
+    fn detects_english_and_code_clusters() {
+        assert!(looks_strongly_english_or_code("CamelCase"));
+        assert!(looks_strongly_english_or_code("foo_bar"));
+        assert!(looks_strongly_english_or_code("struct"));
+        assert!(looks_strongly_english_or_code("commit"));
+        assert!(looks_strongly_english_or_code("version"));
+        assert!(!looks_strongly_english_or_code("womenmingtian"));
+        assert!(!looks_strongly_english_or_code("lvse"));
+        assert!(!looks_strongly_english_or_code("mingtian"));
+    }
+
+    #[test]
+    fn formats_preedit_cleanly() {
+        assert_eq!(format_preedit("womenmingtian"), "wo'men'ming'tian");
+        assert_eq!(format_preedit("fangan"), "fang'an");
+        assert_eq!(format_preedit("HelloWorld"), "HelloWorld");
+    }
+}

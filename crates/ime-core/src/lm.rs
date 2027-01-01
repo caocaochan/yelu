@@ -1,0 +1,638 @@
+//! Language model abstraction for the fast statistical N-gram baseline (Phase 1),
+//! the pure-Rust INT8 tiny neural LM (Phase 2), and `HybridLm` combining both.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::path::Path;
+
+use crate::memory::AppContext;
+use crate::neural::{Int8NeuralLm, KvCache};
+
+/// Compact INT8 context embedding dimension used by the continuous kNN neural cache.
+pub const CONTEXT_EMBED_DIM: usize = 64;
+
+/// Core language model interface used by the joint bilingual lattice and proactive predictor.
+pub trait LanguageModel {
+    /// Conditional log-probability `log P(word | prev2, prev1)` for the fast Stage-1 beam search.
+    fn score_next(&self, prev2: Option<&str>, prev1: Option<&str>, word: &str) -> f32;
+
+    /// Optional Stage-2 neural rerank bonus for a complete candidate token sequence.
+    fn rerank_sequence(&self, _left_context: &[String], _tokens: &[String]) -> f32 {
+        0.0
+    }
+
+    /// Stage-2 batch reranking over multiple candidate token sequences sharing the same
+    /// `left_context` (prefills `left_context` ONCE instead of per-candidate!).
+    fn rerank_batch(&self, left_context: &[String], candidates: &[&[String]]) -> Vec<f32> {
+        candidates
+            .iter()
+            .map(|toks| self.rerank_sequence(left_context, toks))
+            .collect()
+    }
+
+    /// App-aware Stage-2 batch reranking (injects `<CHAT>` / `<CODE>` / `<GENERAL>` domain tag).
+    fn rerank_batch_for_app(
+        &self,
+        _app: AppContext,
+        left_context: &[String],
+        candidates: &[&[String]],
+    ) -> Vec<f32> {
+        self.rerank_batch(left_context, candidates)
+    }
+
+    /// Top-K probable next tokens/phrases given `(prev2, prev1)`, returning `(word, log_prob)`.
+    fn predict_next(&self, prev2: Option<&str>, prev1: Option<&str>, limit: usize) -> Vec<(String, f32)>;
+
+    /// Top-K probable next tokens/phrases given the full recent `left_context` (up to 12+ tokens).
+    /// Neural LMs use the entire window; statistical N-gram LMs default to `(prev2, prev1)`.
+    fn predict_next_with_context(&self, left_context: &[String], limit: usize) -> Vec<(String, f32)> {
+        let prev1 = left_context.last().map(|s| s.as_str());
+        let prev2 = if left_context.len() >= 2 {
+            Some(left_context[left_context.len() - 2].as_str())
+        } else {
+            None
+        };
+        self.predict_next(prev2, prev1, limit)
+    }
+
+    /// App-aware full-context next-word prediction (injects `<CHAT>` / `<CODE>` / `<GENERAL>` tag).
+    fn predict_next_for_app(
+        &self,
+        _app: AppContext,
+        left_context: &[String],
+        limit: usize,
+    ) -> Vec<(String, f32)> {
+        self.predict_next_with_context(left_context, limit)
+    }
+
+    /// Produce a compact INT8 hidden/context vector for the kNN neural cache.
+    fn embed_context(&self, prev2: Option<&str>, prev1: Option<&str>) -> [i8; CONTEXT_EMBED_DIM];
+}
+
+/// Fast in-memory Bigram + Trigram language model with backoff and pre-indexed
+/// next-word prediction lists (< 5 microseconds per lookup).
+#[derive(Debug, Default, Clone)]
+pub struct StaticNgramLm {
+    bigrams: HashMap<String, Vec<(String, f32)>>,
+    trigrams: HashMap<String, Vec<(String, f32)>>,
+    bigram_score: HashMap<(String, String), f32>,
+    trigram_score: HashMap<(String, String, String), f32>,
+}
+
+impl StaticNgramLm {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn insert_bigram(&mut self, prev1: &str, next: &str, log_prob: f32) {
+        self.bigram_score
+            .insert((prev1.to_string(), next.to_string()), log_prob);
+        let list = self.bigrams.entry(prev1.to_string()).or_default();
+        upsert_sorted(list, next, log_prob, 24);
+    }
+
+    pub fn insert_trigram(&mut self, prev2: &str, prev1: &str, next: &str, log_prob: f32) {
+        self.trigram_score.insert(
+            (prev2.to_string(), prev1.to_string(), next.to_string()),
+            log_prob,
+        );
+        let key = format!("{prev2}\x1f{prev1}");
+        let list = self.trigrams.entry(key).or_default();
+        upsert_sorted(list, next, log_prob, 16);
+    }
+
+    pub fn bigram_count(&self) -> usize {
+        self.bigram_score.len()
+    }
+
+    pub fn trigram_count(&self) -> usize {
+        self.trigram_score.len()
+    }
+
+    pub fn iter_bigrams(&self) -> impl Iterator<Item = (&(String, String), f32)> {
+        self.bigram_score.iter().map(|(k, &v)| (k, v))
+    }
+
+    pub fn iter_trigrams(&self) -> impl Iterator<Item = (&(String, String, String), f32)> {
+        self.trigram_score.iter().map(|(k, &v)| (k, v))
+    }
+}
+
+impl LanguageModel for StaticNgramLm {
+    fn score_next(&self, prev2: Option<&str>, prev1: Option<&str>, word: &str) -> f32 {
+        // Keep the unseen backoff baseline at -3.2 so token-count and ZH/EN calibration
+        // remain exact, while guaranteeing EVERY observed bigram/trigram scores strictly
+        // HIGHER than an unseen pair (previously a real bigram with lp=-4.4 scored -4.0 < -3.2!).
+        const BACKOFF: f32 = -3.2;
+        if let (Some(p2), Some(p1)) = (prev2, prev1) {
+            if let Some(&lp) = self
+                .trigram_score
+                .get(&(p2.to_string(), p1.to_string(), word.to_string()))
+            {
+                let lift = ((lp + 8.6) / 8.6).clamp(0.12, 1.0) * 4.2;
+                return BACKOFF + lift;
+            }
+        }
+        if let Some(p1) = prev1 {
+            if let Some(&lp) = self.bigram_score.get(&(p1.to_string(), word.to_string())) {
+                let lift = ((lp + 8.6) / 8.6).clamp(0.06, 1.0) * 3.4;
+                return BACKOFF + lift;
+            }
+        }
+        BACKOFF
+    }
+
+    fn predict_next(&self, prev2: Option<&str>, prev1: Option<&str>, limit: usize) -> Vec<(String, f32)> {
+        let mut merged: HashMap<String, f32> = HashMap::new();
+
+        if let (Some(p2), Some(p1)) = (prev2, prev1) {
+            let key = format!("{p2}\x1f{p1}");
+            if let Some(list) = self.trigrams.get(&key) {
+                for (w, lp) in list {
+                    merged.insert(w.clone(), *lp + 0.85);
+                }
+            }
+        }
+
+        if let Some(p1) = prev1 {
+            if let Some(list) = self.bigrams.get(p1) {
+                for (w, lp) in list {
+                    merged
+                        .entry(w.clone())
+                        .and_modify(|s| *s = s.max(*lp))
+                        .or_insert(*lp);
+                }
+            }
+        }
+
+        let mut out: Vec<(String, f32)> = merged.into_iter().collect();
+        out.sort_by(|a, b| b.1.total_cmp(&a.1));
+        out.truncate(limit);
+        out
+    }
+
+    fn embed_context(&self, prev2: Option<&str>, prev1: Option<&str>) -> [i8; CONTEXT_EMBED_DIM] {
+        let mut acc = [0.0f32; CONTEXT_EMBED_DIM];
+        if let Some(p1) = prev1 {
+            accumulate_hash_features(p1, 1.0, &mut acc);
+        }
+        if let Some(p2) = prev2 {
+            accumulate_hash_features(p2, 0.55, &mut acc);
+        }
+        let norm = acc.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-6);
+        let mut out = [0i8; CONTEXT_EMBED_DIM];
+        for (dst, &v) in out.iter_mut().zip(acc.iter()) {
+            *dst = ((v / norm) * 120.0).round().clamp(-127.0, 127.0) as i8;
+        }
+        out
+    }
+}
+
+/// Hybrid LM combining fast `StaticNgramLm` (Stage-1 beam search) with an optional loaded
+/// `.imelm` INT8 neural model (Stage-2 top-K reranking + Chinese-only proactive prediction +
+/// real hidden states for Layer 3 kNN personal memory).
+#[derive(Debug, Clone)]
+pub struct HybridLm {
+    pub ngram: StaticNgramLm,
+    pub neural: Option<Int8NeuralLm>,
+    /// Blend weight in `[0.0, 1.0]` for the neural model when loaded (default `0.65`).
+    pub neural_weight: f32,
+    /// Small LRU-like cache of `(prev2, prev1) -> hidden` to eliminate redundant forward passes.
+    cached_states: RefCell<Vec<CachedHidden>>,
+}
+
+#[derive(Debug, Clone)]
+struct CachedHidden {
+    app: AppContext,
+    key: Vec<String>,
+    hidden: Vec<f32>,
+}
+
+fn domain_tag_id(model: &Int8NeuralLm, app: AppContext) -> Option<usize> {
+    let tag = match app {
+        AppContext::Chat => "<APP_CHAT>",
+        AppContext::Code => "<APP_CODE>",
+        AppContext::Document => "<APP_DOC>",
+        AppContext::General => "<APP_GEN>",
+    };
+    model.lookup_token(tag)
+}
+
+/// Greedy longest-match tokenizer matching `trainer/prepare_data.py` so multi-char phrases
+/// (e.g. 4-char idioms or committed sentences) never collapse into `<UNK>`.
+fn tokenize_into_ids(model: &Int8NeuralLm, text: &str, out: &mut Vec<usize>) {
+    if text.is_empty() {
+        return;
+    }
+    if let Some(id) = model.lookup_token(text) {
+        out.push(id);
+        return;
+    }
+    let chars: Vec<char> = text.chars().collect();
+    if chars.iter().any(|&c| crate::lattice::is_cjk(c)) {
+        let mut i = 0;
+        let n = chars.len();
+        while i < n {
+            let mut matched = None;
+            let max_l = (n - i).min(4);
+            for l in (1..=max_l).rev() {
+                let s: String = chars[i..i + l].iter().collect();
+                if let Some(id) = model.lookup_token(&s) {
+                    matched = Some((id, l));
+                    break;
+                }
+            }
+            if let Some((id, l)) = matched {
+                out.push(id);
+                i += l;
+            } else {
+                out.push(model.unk_id);
+                i += 1;
+            }
+        }
+        return;
+    }
+    let lower = text.to_ascii_lowercase();
+    out.push(model.lookup_token(&lower).unwrap_or(model.unk_id));
+}
+
+impl Default for HybridLm {
+    fn default() -> Self {
+        Self::new(StaticNgramLm::new())
+    }
+}
+
+impl HybridLm {
+    pub fn new(ngram: StaticNgramLm) -> Self {
+        Self {
+            ngram,
+            neural: None,
+            neural_weight: 0.72,
+            cached_states: RefCell::new(Vec::with_capacity(16)),
+        }
+    }
+
+    pub fn load_neural_model(&mut self, path: &Path) -> std::io::Result<()> {
+        let model = Int8NeuralLm::load_from_file(path)?;
+        self.neural = Some(model);
+        self.cached_states.borrow_mut().clear();
+        Ok(())
+    }
+
+    pub fn set_neural_model(&mut self, model: Int8NeuralLm) {
+        self.neural = Some(model);
+        self.cached_states.borrow_mut().clear();
+    }
+
+    pub fn has_neural(&self) -> bool {
+        self.neural.is_some()
+    }
+
+    fn get_or_compute_hidden_slice(&self, app: AppContext, tokens: &[String]) -> Option<Vec<f32>> {
+        let model = self.neural.as_ref()?;
+        let start = tokens.len().saturating_sub(16);
+        let window = &tokens[start..];
+        {
+            let guard = self.cached_states.borrow();
+            if let Some(c) = guard
+                .iter()
+                .find(|c| c.app == app && c.key.as_slice() == window)
+            {
+                return Some(c.hidden.clone());
+            }
+        }
+        let mut cache = KvCache::new(&model.config);
+        let mut h = model.forward_step(model.bos_id, &mut cache);
+        if let Some(tag_id) = domain_tag_id(model, app) {
+            h = model.forward_step(tag_id, &mut cache);
+        }
+        let mut ids = Vec::with_capacity(window.len() * 2);
+        for tok in window {
+            tokenize_into_ids(model, tok, &mut ids);
+        }
+        let id_start = ids.len().saturating_sub(24);
+        for &id in &ids[id_start..] {
+            h = model.forward_step(id, &mut cache);
+        }
+        let mut guard = self.cached_states.borrow_mut();
+        if guard.len() >= 16 {
+            guard.remove(0);
+        }
+        guard.push(CachedHidden {
+            app,
+            key: window.to_vec(),
+            hidden: h.clone(),
+        });
+        Some(h)
+    }
+
+    fn get_or_compute_hidden(&self, prev2: Option<&str>, prev1: Option<&str>) -> Option<Vec<f32>> {
+        let mut key = Vec::with_capacity(2);
+        if let Some(p2) = prev2 {
+            key.push(p2.to_string());
+        }
+        if let Some(p1) = prev1 {
+            key.push(p1.to_string());
+        }
+        self.get_or_compute_hidden_slice(AppContext::General, &key)
+    }
+
+    /// Build a reusable KV-cache seeded with `<BOS>`, the active domain tag, and up-to-12 context tokens.
+    fn prefill_context_cache(&self, app: AppContext, left_context: &[String]) -> Option<(KvCache, Vec<f32>)> {
+        let model = self.neural.as_ref()?;
+        let mut cache = KvCache::new(&model.config);
+        let mut h = model.forward_step(model.bos_id, &mut cache);
+        if let Some(tag_id) = domain_tag_id(model, app) {
+            h = model.forward_step(tag_id, &mut cache);
+        }
+        let start = left_context.len().saturating_sub(12);
+        let mut ids = Vec::with_capacity(20);
+        for tok in &left_context[start..] {
+            tokenize_into_ids(model, tok, &mut ids);
+        }
+        let id_start = ids.len().saturating_sub(16);
+        for &id in &ids[id_start..] {
+            h = model.forward_step(id, &mut cache);
+        }
+        Some((cache, h))
+    }
+}
+
+impl LanguageModel for HybridLm {
+    /// Stage-1 beam search always uses ultra-fast O(1) N-gram scoring (microseconds!).
+    /// Neural scoring is applied cleanly in Stage-2 `rerank_sequence` over the top-K candidates.
+    fn score_next(&self, prev2: Option<&str>, prev1: Option<&str>, word: &str) -> f32 {
+        self.ngram.score_next(prev2, prev1, word)
+    }
+
+    fn rerank_sequence(&self, left_context: &[String], tokens: &[String]) -> f32 {
+        let Some(model) = &self.neural else {
+            return 0.0;
+        };
+        if tokens.is_empty() {
+            return 0.0;
+        }
+        // Fast single-step scoring when `tokens` is 1 token (reuses cached context hidden state!).
+        let prev1 = left_context.last().map(|s| s.as_str());
+        let prev2 = if left_context.len() >= 2 {
+            Some(left_context[left_context.len() - 2].as_str())
+        } else {
+            None
+        };
+        if tokens.len() == 1 {
+            let Some(id) = model.lookup_token(&tokens[0]) else {
+                return 0.0;
+            };
+            let Some(h) = self.get_or_compute_hidden(prev2, prev1) else {
+                return 0.0;
+            };
+            let logit = model.score_candidate_ids(&h, &[id])[0];
+            return (logit * 0.25).clamp(-2.5, 2.5) * self.neural_weight;
+        }
+
+        // Multi-token path: prefill short context once, step through tokens, sum targeted logits.
+        let Some((mut cache, mut h)) = self.prefill_context_cache(AppContext::General, left_context) else {
+            return 0.0;
+        };
+        let mut total = 0.0f32;
+        let mut scored_steps = 0usize;
+        for (idx, tok) in tokens.iter().enumerate() {
+            if let Some(id) = model.lookup_token(tok) {
+                let logit = model.score_candidate_ids(&h, &[id])[0];
+                total += (logit * 0.22).clamp(-2.5, 2.5);
+                scored_steps += 1;
+                if idx + 1 < tokens.len() {
+                    h = model.forward_step(id, &mut cache);
+                }
+            } else if idx + 1 < tokens.len() {
+                h = model.forward_step(model.unk_id, &mut cache);
+            }
+        }
+        if scored_steps == 0 {
+            0.0
+        } else {
+            (total / (scored_steps as f32).sqrt()) * self.neural_weight
+        }
+    }
+
+    fn rerank_batch(&self, left_context: &[String], candidates: &[&[String]]) -> Vec<f32> {
+        self.rerank_batch_for_app(AppContext::General, left_context, candidates)
+    }
+
+    fn rerank_batch_for_app(
+        &self,
+        app: AppContext,
+        left_context: &[String],
+        candidates: &[&[String]],
+    ) -> Vec<f32> {
+        let Some(model) = &self.neural else {
+            return vec![0.0; candidates.len()];
+        };
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+
+        // Prefill `<BOS> + <DOMAIN_TAG> + left_context` ONCE and share the KV-cache across all candidates!
+        let Some((base_cache, base_h)) = self.prefill_context_cache(app, left_context) else {
+            return vec![0.0; candidates.len()];
+        };
+
+        // Full prefix KV-cache sharing: candidates sharing `["我们", "明天"]` or `["我是", "你的"]`
+        // compute each shared prefix step ONCE instead of per-candidate (~4x faster Stage-2 rerank!).
+        let mut prefix_cache: HashMap<Vec<usize>, (KvCache, Vec<f32>)> = HashMap::new();
+        let mut out = Vec::with_capacity(candidates.len());
+
+        for &tokens in candidates {
+            if tokens.is_empty() {
+                out.push(0.0);
+                continue;
+            }
+            let mut ids = Vec::with_capacity(tokens.len() * 2);
+            for tok in tokens {
+                tokenize_into_ids(model, tok, &mut ids);
+            }
+            if ids.is_empty() {
+                out.push(0.0);
+                continue;
+            }
+            if ids.len() == 1 {
+                let id0 = ids[0];
+                let score = if id0 != model.unk_id {
+                    let logit = model.score_candidate_ids(&base_h, &[id0])[0];
+                    (logit * 0.28).clamp(-3.2, 3.2) * self.neural_weight
+                } else {
+                    // Rare OOV tokens must NOT get a free `0.0` above in-vocab words with negative logits!
+                    -2.2 * self.neural_weight
+                };
+                out.push(score);
+                continue;
+            }
+
+            let mut total = 0.0f32;
+            let mut scored_steps = 0usize;
+            // With AVX2 SIMD (~0.12 ms/step), we can score full 12-token (15-25 char) sentences!
+            let max_toks = ids.len().min(12);
+
+            // Step 0 scored directly against shared `base_h` (0 extra forward passes!).
+            let id0 = ids[0];
+            if id0 != model.unk_id {
+                let logit = model.score_candidate_ids(&base_h, &[id0])[0];
+                total += (logit * 0.26).clamp(-3.2, 3.2);
+                scored_steps += 1;
+            } else {
+                total += -2.0;
+                scored_steps += 1;
+            }
+
+            let mut prefix = Vec::with_capacity(max_toks);
+            prefix.push(id0);
+            let (mut cache, mut h) = if let Some((c, h1)) = prefix_cache.get(&prefix) {
+                (c.clone(), h1.clone())
+            } else {
+                let mut c = base_cache.clone();
+                let h1 = model.forward_step(id0, &mut c);
+                prefix_cache.insert(prefix.clone(), (c.clone(), h1.clone()));
+                (c, h1)
+            };
+
+            for (idx, &id) in ids.iter().enumerate().take(max_toks).skip(1) {
+                if id != model.unk_id {
+                    let logit = model.score_candidate_ids(&h, &[id])[0];
+                    total += (logit * 0.26).clamp(-3.2, 3.2);
+                    scored_steps += 1;
+                } else {
+                    total += -2.0;
+                    scored_steps += 1;
+                }
+                if idx + 1 < max_toks {
+                    prefix.push(id);
+                    if let Some((c, hn)) = prefix_cache.get(&prefix) {
+                        cache = c.clone();
+                        h = hn.clone();
+                    } else {
+                        h = model.forward_step(id, &mut cache);
+                        prefix_cache.insert(prefix.clone(), (cache.clone(), h.clone()));
+                    }
+                }
+            }
+
+            if scored_steps == 0 {
+                out.push(0.0);
+            } else {
+                out.push((total / (scored_steps as f32).sqrt()) * self.neural_weight);
+            }
+        }
+        out
+    }
+
+    fn predict_next(&self, prev2: Option<&str>, prev1: Option<&str>, limit: usize) -> Vec<(String, f32)> {
+        let mut ctx = Vec::with_capacity(2);
+        if let Some(p2) = prev2 {
+            ctx.push(p2.to_string());
+        }
+        if let Some(p1) = prev1 {
+            ctx.push(p1.to_string());
+        }
+        self.predict_next_with_context(&ctx, limit)
+    }
+
+    fn predict_next_with_context(&self, left_context: &[String], limit: usize) -> Vec<(String, f32)> {
+        self.predict_next_for_app(AppContext::General, left_context, limit)
+    }
+
+    fn predict_next_for_app(
+        &self,
+        app: AppContext,
+        left_context: &[String],
+        limit: usize,
+    ) -> Vec<(String, f32)> {
+        let prev1 = left_context.last().map(|s| s.as_str());
+        let prev2 = if left_context.len() >= 2 {
+            Some(left_context[left_context.len() - 2].as_str())
+        } else {
+            None
+        };
+        let ng_preds = self.ngram.predict_next(prev2, prev1, limit * 2);
+        let Some(model) = &self.neural else {
+            return ng_preds.into_iter().take(limit).collect();
+        };
+        let Some(hidden) = self.get_or_compute_hidden_slice(app, left_context) else {
+            return ng_preds.into_iter().take(limit).collect();
+        };
+
+        // Neural predictions strictly focus on Chinese tokens using up to 16 tokens of context!
+        let neural_preds = model.predict_top_k_chinese(&hidden, limit * 2);
+        let w = self.neural_weight;
+        const NG_FLOOR: f32 = -5.5;
+        const NN_FLOOR: f32 = -8.5;
+
+        let ng_map: HashMap<String, f32> = ng_preds.into_iter().collect();
+        let nn_map: HashMap<String, f32> = neural_preds.into_iter().collect();
+
+        let mut keys: std::collections::HashSet<&str> =
+            std::collections::HashSet::with_capacity(ng_map.len() + nn_map.len());
+        for k in ng_map.keys() {
+            keys.insert(k.as_str());
+        }
+        for k in nn_map.keys() {
+            keys.insert(k.as_str());
+        }
+
+        let mut out: Vec<(String, f32)> = keys
+            .into_iter()
+            .map(|k| {
+                let ng = ng_map.get(k).copied().unwrap_or(NG_FLOOR);
+                let nn = nn_map.get(k).copied().unwrap_or(NN_FLOOR);
+                (k.to_string(), ng * (1.0 - w) + nn * w)
+            })
+            .collect();
+        out.sort_by(|a, b| b.1.total_cmp(&a.1));
+        out.truncate(limit);
+        out
+    }
+
+    fn embed_context(&self, prev2: Option<&str>, prev1: Option<&str>) -> [i8; CONTEXT_EMBED_DIM] {
+        if let (Some(model), Some(hidden)) = (&self.neural, self.get_or_compute_hidden(prev2, prev1)) {
+            return model.hidden_to_knn_vec(&hidden);
+        }
+        self.ngram.embed_context(prev2, prev1)
+    }
+}
+
+fn upsert_sorted(list: &mut Vec<(String, f32)>, word: &str, lp: f32, max_len: usize) {
+    if let Some(slot) = list.iter_mut().find(|(w, _)| w == word) {
+        if lp > slot.1 {
+            slot.1 = lp;
+            list.sort_by(|a, b| b.1.total_cmp(&a.1));
+        }
+        return;
+    }
+    list.push((word.to_string(), lp));
+    list.sort_by(|a, b| b.1.total_cmp(&a.1));
+    if list.len() > max_len {
+        list.truncate(max_len);
+    }
+}
+
+fn accumulate_hash_features(token: &str, weight: f32, out: &mut [f32; CONTEXT_EMBED_DIM]) {
+    let mut project = |bytes: &[u8], w: f32| {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        for k in 0..4u64 {
+            let mix = h.wrapping_add(k.wrapping_mul(0x9e3779b97f4a7c15));
+            let idx = (mix as usize) % CONTEXT_EMBED_DIM;
+            let sign = if (mix >> 63) == 0 { 1.0 } else { -1.0 };
+            out[idx] += sign * w;
+        }
+    };
+
+    project(token.as_bytes(), weight);
+    for ch in token.chars() {
+        let mut buf = [0u8; 4];
+        let s = ch.encode_utf8(&mut buf);
+        project(s.as_bytes(), weight * 0.45);
+    }
+}

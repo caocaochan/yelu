@@ -1,0 +1,233 @@
+#![windows_subsystem = "windows"]
+//! Persistent out-of-process Windows IME daemon (`ime-daemon.exe`).
+//!
+//! Owns the single shared `ImeEngine` (190K-entry `.imedict` + 7.2 MB INT8 `.imelm` +
+//! personal learning memory), serves all apps over an AppContainer-accessible Named Pipe,
+//! renders the native Direct2D + DirectWrite + Windows 11 Acrylic candidate popup, and
+//! hosts the system tray icon.
+
+mod pipe_server;
+mod popup;
+mod tray;
+
+use std::collections::HashMap;
+use std::env;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use ime_core::memory::PersonalMemory;
+use ime_core::{EngineConfig, ImeEngine};
+use ime_ipc::{CandidateView, APP_NAME};
+use windows::core::w;
+use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::HiDpi::{
+    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DispatchMessageW, GetMessageW, TranslateMessage, MSG,
+};
+
+use crate::pipe_server::{apply_settings_json, spawn_pipe_server, SharedDaemonState};
+use crate::popup::{load_private_fallback_fonts, CandidatePopup, PopupModel};
+use crate::tray::TrayIcon;
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    let preview_mode = args.iter().any(|a| a == "--preview");
+
+    // Single-instance guard (skipped only in --preview mode) so duplicate spawns never
+    // create duplicate tray icons or race on the Named Pipe.
+    let _single_instance_mutex = if !preview_mode {
+        let h = unsafe { CreateMutexW(None, false, w!("Local\\YeluImeDaemonMutex")) };
+        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            return;
+        }
+        h.ok()
+    } else {
+        None
+    };
+
+    // Must be called before creating any Win32/Direct2D window so Windows renders
+    // at native physical resolution (150%/200%/4K) with zero bilinear upscaling!
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+
+    // Load bundled Plangothic extended Unicode fallback fonts privately if present.
+    if let Some(font_dir) = find_asset_path("fonts").or_else(|| find_asset_path("data/fonts")) {
+        let n = load_private_fallback_fonts(&font_dir);
+        if n > 0 {
+            eprintln!("[ime-daemon] Loaded {n} private Unicode fallback font(s) from {}", font_dir.display());
+        }
+    }
+
+    let mut engine = ImeEngine::with_builtin_seed(EngineConfig::default());
+    if let Some(dict_path) = find_asset_path("data/ime_full.imedict")
+        .or_else(|| find_asset_path("ime_full.imedict"))
+    {
+        if let Ok(stats) = engine.load_binary_dict(&dict_path) {
+            eprintln!(
+                "[ime-daemon] Loaded dict `{}` ({} ZH, {} EN)",
+                dict_path.display(),
+                stats.zh_entries,
+                stats.en_words
+            );
+        }
+    }
+    if let Some(model_path) = find_asset_path("data/models/ime_8m_int8.imelm")
+        .or_else(|| find_asset_path("ime_8m_int8.imelm"))
+    {
+        if engine.load_neural_model(&model_path).is_ok() {
+            eprintln!("[ime-daemon] Loaded INT8 neural model `{}`", model_path.display());
+        }
+    }
+
+    let data_dir = app_data_dir();
+    migrate_legacy_data_dir(&data_dir);
+
+    let mut init_popup_model = PopupModel::default();
+    let settings_path = data_dir.join("settings.json");
+    let last_settings_mtime = std::fs::metadata(&settings_path)
+        .ok()
+        .and_then(|m| m.modified().ok());
+    if let Ok(json) = std::fs::read_to_string(&settings_path) {
+        apply_settings_json(&mut engine, Some(&mut init_popup_model), &json);
+    }
+
+    let mem_path = data_dir.join("personal.ime-mem");
+    let last_memory_mtime = std::fs::metadata(&mem_path)
+        .ok()
+        .and_then(|m| m.modified().ok());
+    if mem_path.exists() {
+        if let Ok(mem) = PersonalMemory::load_from_file(&mem_path) {
+            engine.memory = mem;
+            eprintln!("[ime-daemon] Restored personal memory from {}", mem_path.display());
+        }
+    }
+
+    let popup_model = Arc::new(Mutex::new(init_popup_model));
+    let popup = CandidatePopup::create(popup_model.clone())
+        .expect("failed to create Direct2D Acrylic candidate popup");
+
+    let shared = Arc::new(Mutex::new(SharedDaemonState {
+        engine,
+        caret_by_session: HashMap::new(),
+        settings_path,
+        memory_path: mem_path.clone(),
+        last_settings_mtime,
+        last_memory_mtime,
+        last_reload_check: Instant::now(),
+        commits_since_save: 0,
+    }));
+
+    let hwnd_raw = popup.hwnd().0 as usize;
+    let notify_ui: Arc<dyn Fn() + Send + Sync> = Arc::new(move || unsafe {
+        let hwnd = windows::Win32::Foundation::HWND(hwnd_raw as *mut _);
+        let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+            hwnd,
+            popup::WM_IME_UPDATE_UI,
+            windows::Win32::Foundation::WPARAM(0),
+            windows::Win32::Foundation::LPARAM(0),
+        );
+    });
+
+    let _tray = TrayIcon::create(shared.clone(), popup_model.clone(), notify_ui.clone()).ok();
+
+    spawn_pipe_server(shared.clone(), popup_model.clone(), notify_ui);
+
+    if preview_mode {
+        // Show a live sample of the Windows 11 Acrylic + Direct2D candidate popup right away!
+        let mut pm = popup_model.lock().unwrap();
+        pm.visible = true;
+        pm.caret_x = 240;
+        pm.caret_y = 220;
+        pm.preedit = "biang'biang'mian".into();
+        pm.prediction_mode = false;
+        pm.candidates = vec![
+            CandidateView {
+                text: "𰻞𰻞面".into(),
+                hint: String::new(),
+                is_prediction: false,
+                is_english: false,
+            },
+            CandidateView {
+                text: "我们明天去公司".into(),
+                hint: String::new(),
+                is_prediction: false,
+                is_english: false,
+            },
+            CandidateView {
+                text: "这个 bug 怎么 fix".into(),
+                hint: String::new(),
+                is_prediction: false,
+                is_english: false,
+            },
+        ];
+        drop(pm);
+        popup.notify_update();
+    }
+
+    // Standard Win32 STA message pump
+    let mut msg = MSG::default();
+    unsafe {
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+    // Persist personal memory cleanly on daemon shutdown.
+    if let Ok(st) = shared.lock() {
+        if let Some(parent) = mem_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = st.engine.memory.save_to_file(&mem_path);
+    }
+}
+
+fn find_asset_path(rel: &str) -> Option<PathBuf> {
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let p = dir.join(rel);
+            if p.exists() {
+                return Some(p);
+            }
+        }
+    }
+    let cwd = Path::new(rel);
+    if cwd.exists() {
+        return Some(cwd.to_path_buf());
+    }
+    None
+}
+
+fn app_data_dir() -> PathBuf {
+    env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(APP_NAME)
+}
+
+/// Seamless one-time migration of settings & personal memory from legacy `%APPDATA%\LingType`
+/// into `%APPDATA%\Yelu` when upgrading to 夜录 (Yelu).
+fn migrate_legacy_data_dir(new_dir: &Path) {
+    let Some(parent) = new_dir.parent() else {
+        return;
+    };
+    let legacy = parent.join("LingType");
+    if !legacy.exists() {
+        return;
+    }
+    let _ = std::fs::create_dir_all(new_dir);
+    for fname in ["settings.json", "personal.ime-mem"] {
+        let src = legacy.join(fname);
+        let dst = new_dir.join(fname);
+        if src.exists() && !dst.exists() {
+            let _ = std::fs::copy(&src, &dst);
+        }
+    }
+}

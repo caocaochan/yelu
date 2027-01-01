@@ -1,0 +1,31 @@
+{
+  "target_model": {
+    "parameters": "8M",
+    "vocab_size": 20480,
+    "quantization": "INT8",
+    "architecture_candidates": ["4-layer Causal Transformer (d=256)", "3-layer GRU (h=384)"],
+    "teacher_distillation": "Qwen3-8B or Qwen3-14B (top-32 offline soft logits)"
+  },
+  "starter_recipe_tokens": 250000000,
+  "lexicons": [
+    { "repo": "mozillazg/pinyin-data", "platform": "github", "license": "MIT", "role": "single_char_pinyin" },
+    { "repo": "mozillazg/phrase-pinyin-data", "platform": "github", "license": "MIT", "role": "polyphone_phrase_pinyin" },
+    { "repo": "amzxyz/rime_wanxiang", "platform": "github", "license": "CC-BY-4.0", "role": "modern_simplified_zh_lexicon" },
+    { "repo": "hermitdave/FrequencyWords", "platform": "github", "license": "CC-BY-SA-4.0", "role": "conversational_en_freq" }
+  ],
+  "corpora": [
+    { "repo": "HuggingFaceFW/fineweb-2", "subset": "cmn_Hans", "platform": "huggingface", "license": "ODC-By-1.0", "weight": 0.35 },
+    { "repo": "thu-coai/lccc", "mirror": "silver/lccc", "platform": "huggingface", "license": "MIT", "weight": 0.12 },
+    { "repo": "wangrui6/Zhihu-KOL", "platform": "huggingface", "weight": 0.04 },
+    { "repo": "networkcat/V2EX", "platform": "huggingface", "weight": 0.04 },
+    { "repo": "HuggingFaceFW/fineweb-edu", "subset": "sample-10BT", "platform": "huggingface", "license": "ODC-By-1.0", "weight": 0.18 },
+    { "repo": "OpenAssistant/oasst2", "platform": "huggingface", "license": "Apache-2.0", "weight": 0.07 },
+    { "repo": "Shelton1013/SwitchLingua_text", "platform": "huggingface", "weight": 0.14 },
+    { "repo": "BAAI/CS-Dialogue", "platform": "huggingface", "note": "text transcripts only", "weight": 0.03 },
+    { "repo": "CAiRE/ASCEND", "platform": "huggingface", "note": "text transcripts only", "weight": 0.03 }
+  ],
+  "evaluation": [
+    { "repo": "Duyu/Pinyin-Hanzi", "platform": "huggingface", "role": "pinyin_to_hanzi_eval" },
+    { "repo": "chinese-babylm-org/hanzi-pinyin", "platform": "huggingface", "role": "pinyin_to_hanzi_eval" }
+  ]
+}

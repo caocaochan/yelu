@@ -1,0 +1,43 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+*.res
+
+# Compiled installers, binaries & runtime outputs
+/dist/
+*.exe
+*.dll
+*.msi
+
+# Datasets, lexicons, fonts, trained checkpoints & exported binary models
+/data/
+/checkpoints/
+*.imedict
+*.imelm
+*.ime-mem
+*.pt
+*.pth
+*.safetensors
+*.bin
+*.tsv
+*.ttf
+*.otf
+*.ttc
+
+# Python environments & caches
+/.venv/
+/venv/
+**/__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Local settings, logs, secrets & editor/OS files
+settings.json
+*.log
+.env
+.env.*
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

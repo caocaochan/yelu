@@ -1,0 +1,1236 @@
+//! Joint Simplified Chinese + English Bilingual Lattice & K-Best Beam Decoder.
+//!
+//! Simultaneously evaluates Pinyin syllable paths (exact, fuzzy, tail-prefix, abbreviated)
+//! and English word/identifier paths in one unified scoring graph—eliminating Shift-key
+//! modal switching while supporting mixed sentences like `我刚 push 了一个 commit`.
+
+use std::collections::HashSet;
+
+use crate::lm::LanguageModel;
+use crate::memory::{AppContext, PersonalMemory};
+use crate::pinyin::{
+    build_syllable_dag, format_preedit, is_clean_pinyin_sequence, is_valid_syllable,
+    looks_strongly_english_or_code, FuzzyConfig, SyllableKind,
+};
+use crate::script::{
+    is_mixed_script_hybrid, is_simplified_only, is_traditional_only, matches_script_mode,
+    to_traditional, ScriptMode,
+};
+use crate::trie::{EnglishTrie, PinyinLexicon};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenLang {
+    Chinese,
+    English,
+    Mixed,
+}
+
+#[derive(Debug, Clone)]
+pub struct DecodedCandidate {
+    pub text: String,
+    pub tokens: Vec<String>,
+    pub score: f32,
+    pub lang: TokenLang,
+    pub consumed_bytes: usize,
+    pub is_prediction: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct DecoderConfig {
+    pub beam_width: usize,
+    pub max_candidates: usize,
+    pub smart_spacing: bool,
+    pub script_mode: ScriptMode,
+    pub fuzzy: FuzzyConfig,
+}
+
+impl Default for DecoderConfig {
+    fn default() -> Self {
+        Self {
+            beam_width: 24,
+            max_candidates: 100,
+            smart_spacing: true,
+            script_mode: ScriptMode::Simplified,
+            fuzzy: FuzzyConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct LatticeEdge {
+    end: usize,
+    text: String,
+    lang: TokenLang,
+    base_score: f32,
+    is_exact_full: bool,
+    is_abbrev_or_tail: bool,
+}
+
+#[derive(Debug, Clone)]
+struct BeamState {
+    score: f32,
+    tokens: Vec<String>,
+    token_ends: Vec<usize>,
+    langs: Vec<TokenLang>,
+    all_exact_full: bool,
+    used_abbrev_or_tail: bool,
+}
+
+/// Decode a raw ASCII input buffer into ranked Simplified Chinese, English, and Mixed candidates.
+pub fn decode_bilingual_lattice<M: LanguageModel>(
+    raw: &str,
+    left_context: &[String],
+    app: AppContext,
+    zh_lex: &PinyinLexicon,
+    en_trie: &EnglishTrie,
+    lm: &M,
+    memory: &PersonalMemory,
+    first_letter_predictions: &[(String, f32)],
+    cfg: &DecoderConfig,
+) -> Vec<DecodedCandidate> {
+    if raw.is_empty() {
+        return Vec::new();
+    }
+
+    let n = raw.len();
+    let lower = raw.to_ascii_lowercase();
+    let strong_en = looks_strongly_english_or_code(raw);
+    let clean_py = !strong_en && is_clean_pinyin_sequence(&lower);
+    let is_single_exact_syllable =
+        !strong_en && !lower.contains('\'') && is_valid_syllable(&lower);
+
+    let mut edges: Vec<Vec<LatticeEdge>> = vec![Vec::new(); n + 1];
+
+    // 1) Build Chinese Pinyin edges (1..=4 syllable spans) unless input is clearly code/uppercase.
+    if !raw.bytes().any(|b| b.is_ascii_uppercase() || matches!(b, b'_' | b'/' | b':')) {
+        let syl_dag = build_syllable_dag(&lower);
+        add_chinese_word_edges(
+            &syl_dag,
+            n,
+            is_single_exact_syllable,
+            zh_lex,
+            memory,
+            &cfg.fuzzy,
+            cfg.script_mode,
+            &mut edges,
+        );
+    }
+
+    // 2) Build English word / prefix / passthrough edges at every valid ASCII span.
+    add_english_edges(raw, &lower, strong_en, clean_py, app, en_trie, memory, &mut edges);
+
+    // 3) K-Best Beam Search over the joint bilingual DAG.
+    let mut beams: Vec<Vec<BeamState>> = vec![Vec::new(); n + 1];
+    beams[0].push(BeamState {
+        score: 0.0,
+        tokens: Vec::new(),
+        token_ends: Vec::new(),
+        langs: Vec::new(),
+        all_exact_full: true,
+        used_abbrev_or_tail: false,
+    });
+
+    let switch_penalty = match app {
+        AppContext::Code => -0.35,
+        AppContext::Chat => -0.55,
+        AppContext::Document | AppContext::General => -0.80,
+    };
+
+    for pos in 0..n {
+        if beams[pos].is_empty() || edges[pos].is_empty() {
+            continue;
+        }
+        let current_beams = beams[pos].clone();
+        for state in &current_beams {
+            for edge in &edges[pos] {
+                if memory.is_banned(&edge.text) {
+                    continue;
+                }
+                let prev2 = prev_token(left_context, &state.tokens, 2);
+                let prev1 = prev_token(left_context, &state.tokens, 1);
+
+                let lm_score = lm.score_next(prev2, prev1, &edge.text);
+                let personal_score = memory.score_candidate(prev2, prev1, &edge.text, app);
+                let lang_switch = match state.langs.last() {
+                    Some(&prev_lang) if prev_lang != edge.lang => switch_penalty,
+                    _ => 0.0,
+                };
+
+                let new_score = state.score + edge.base_score + lm_score * 0.85 + personal_score + lang_switch;
+                let mut tokens = state.tokens.clone();
+                tokens.push(edge.text.clone());
+                let mut token_ends = state.token_ends.clone();
+                token_ends.push(edge.end);
+                let mut langs = state.langs.clone();
+                langs.push(edge.lang);
+
+                beams[edge.end].push(BeamState {
+                    score: new_score,
+                    tokens,
+                    token_ends,
+                    langs,
+                    all_exact_full: state.all_exact_full && edge.is_exact_full,
+                    used_abbrev_or_tail: state.used_abbrev_or_tail || edge.is_abbrev_or_tail,
+                });
+            }
+        }
+
+        // Prune downstream beams lazily when we visit each node, or eagerly if large.
+        for next_pos in (pos + 1)..=n {
+            if beams[next_pos].len() > cfg.beam_width * 2 {
+                prune_beams(&mut beams[next_pos], cfg.beam_width);
+            }
+        }
+    }
+
+    prune_beams(&mut beams[n], cfg.beam_width);
+
+    let mut candidates: Vec<DecodedCandidate> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    // Inject high-priority first-letter filtered predictions (when user typed 1–2 chars after commit).
+    if raw.len() <= 2 && !first_letter_predictions.is_empty() {
+        for (pred_text, pred_score) in first_letter_predictions.iter().take(2) {
+            if !memory.is_banned(pred_text) && seen.insert(pred_text.clone()) {
+                let lang = classify_text_lang(pred_text);
+                candidates.push(DecodedCandidate {
+                    text: pred_text.clone(),
+                    tokens: vec![pred_text.clone()],
+                    score: *pred_score + 1.2,
+                    lang,
+                    consumed_bytes: n,
+                    is_prediction: true,
+                });
+            }
+        }
+    }
+
+    // When the entire input is clean full Pinyin and at least one exact full-syllable Chinese beam exists,
+    // demote beams that hacked up valid syllables via `TailPrefix` / `InitialAbbrev` (e.g. `shangban` -> `上把你`).
+    let has_exact_full_zh_beam = clean_py
+        && beams[n]
+            .iter()
+            .any(|s| s.all_exact_full && s.langs.iter().any(|l| *l == TokenLang::Chinese));
+
+    // Add full-span beam results (suppressing mixed S+T hybrids & respecting ScriptMode).
+    for state in &beams[n] {
+        if has_exact_full_zh_beam && state.used_abbrev_or_tail {
+            continue;
+        }
+        let joined = join_tokens(&state.tokens, cfg.smart_spacing);
+        if memory.is_banned(&joined) || is_mixed_script_hybrid(&joined) {
+            continue;
+        }
+        if cfg.script_mode == ScriptMode::Simplified && joined.chars().any(is_traditional_only) {
+            continue;
+        }
+        if !seen.insert(joined.clone()) {
+            continue;
+        }
+        let lang = aggregate_lang(&state.langs);
+        candidates.push(DecodedCandidate {
+            text: joined,
+            tokens: state.tokens.clone(),
+            score: state.score,
+            lang,
+            consumed_bytes: n,
+            is_prediction: false,
+        });
+    }
+
+    // Add English prefix completions if the entire buffer is an English prefix (e.g., `comp` -> `commit`, `compile`).
+    if raw.len() >= 2 && raw.bytes().all(|b| b.is_ascii_alphabetic()) {
+        let en_prefs = en_trie.lookup_prefix(&lower, 4);
+        let en_bonus = if strong_en {
+            1.8
+        } else if !clean_py && raw.len() >= 3 {
+            0.9
+        } else if app == AppContext::Code && raw.len() >= 3 && !is_single_exact_syllable {
+            -0.3
+        } else if is_single_exact_syllable {
+            -4.5
+        } else {
+            -2.8
+        };
+        for entry in en_prefs {
+            let text = preserve_case_if_needed(raw, &entry.text);
+            if memory.is_banned(&text) || !seen.insert(text.clone()) {
+                continue;
+            }
+            let prev2 = prev_token(left_context, &[], 2);
+            let prev1 = prev_token(left_context, &[], 1);
+            let missing_chars = entry.text.len().saturating_sub(raw.len()) as f32;
+            let prefix_penalty = missing_chars * 0.75;
+            let score = entry.log_prob
+                + en_bonus
+                - prefix_penalty
+                + lm.score_next(prev2, prev1, &text) * 0.7
+                + memory.score_candidate(prev2, prev1, &text, app);
+            candidates.push(DecodedCandidate {
+                text: text.clone(),
+                tokens: vec![text],
+                score,
+                lang: TokenLang::English,
+                consumed_bytes: n,
+                is_prediction: false,
+            });
+        }
+    }
+
+    // Direct Unicode hex lookup: typing `u30ede` or `u4e2d` surfaces that exact Unicode character!
+    if let Some(ch) = parse_unicode_hex_query(&lower) {
+        let s = ch.to_string();
+        if seen.insert(s.clone()) {
+            candidates.push(DecodedCandidate {
+                text: s.clone(),
+                tokens: vec![s],
+                score: 12.0,
+                lang: classify_text_lang(&ch.to_string()),
+                consumed_bytes: n,
+                is_prediction: false,
+            });
+        }
+    }
+
+    // Add personal dynamic-lexicon exact/abbrev overrides for whole raw string.
+    // Explicitly taught or personally committed mappings take decisive priority over generic splits.
+    for (word, boost) in memory.lookup_pinyin_override(&lower) {
+        if !memory.is_banned(&word) {
+            let lang = classify_text_lang(&word);
+            let override_score = boost + 8.5;
+            if let Some(existing) = candidates.iter_mut().find(|c| c.text == word) {
+                existing.score = existing.score.max(override_score);
+            } else {
+                seen.insert(word.clone());
+                candidates.push(DecodedCandidate {
+                    text: word.clone(),
+                    tokens: vec![word],
+                    score: override_score,
+                    lang,
+                    consumed_bytes: n,
+                    is_prediction: false,
+                });
+            }
+        }
+    }
+
+    // Always include raw ASCII passthrough as a fallback option so user can never be trapped,
+    // but keep it well below real Chinese candidates when valid Chinese paths exist and the
+    // buffer is not an actual English dictionary word (covers both full Pinyin and jianpin like `wsndls`).
+    let best_zh_score = beams[n]
+        .iter()
+        .filter(|s| s.langs.iter().any(|l| *l == TokenLang::Chinese))
+        .map(|s| s.score)
+        .fold(f32::NEG_INFINITY, f32::max);
+    let has_zh_beam = best_zh_score.is_finite();
+    let is_known_en_word = en_trie.lookup_exact(&lower).is_some();
+    if seen.insert(raw.to_string()) {
+        let raw_score = if strong_en {
+            -1.5
+        } else if (clean_py || has_zh_beam) && !is_known_en_word {
+            // Anchor relative to the best Chinese beam so 5-10 char jianpin (`wsndls`, `wsmzmy`)
+            // never loses #1 to raw ASCII in Code or General mode (Enter still commits raw ASCII!).
+            let floor = if app == AppContext::Code { -18.0 } else { -26.0 };
+            (best_zh_score - 6.0).min(floor)
+        } else if app == AppContext::Code {
+            -6.5
+        } else {
+            -9.5
+        };
+        candidates.push(DecodedCandidate {
+            text: raw.to_string(),
+            tokens: vec![raw.to_string()],
+            score: raw_score,
+            lang: TokenLang::English,
+            consumed_bytes: n,
+            is_prediction: false,
+        });
+    }
+
+    candidates.sort_by(|a, b| b.score.total_cmp(&a.score));
+
+    // Stage 2: Full prefix-shared AVX2 batch neural reranking on top-12 full-sentence Chinese/Mixed paths!
+    let rerank_indices: Vec<usize> = candidates
+        .iter()
+        .enumerate()
+        .take(18)
+        .filter(|(_, c)| c.lang != TokenLang::English && !c.is_prediction && c.consumed_bytes == n)
+        .take(12)
+        .map(|(i, _)| i)
+        .collect();
+    if !rerank_indices.is_empty() {
+        let slices: Vec<&[String]> = rerank_indices
+            .iter()
+            .map(|&i| candidates[i].tokens.as_slice())
+            .collect();
+        let bonuses = lm.rerank_batch_for_app(app, left_context, &slices);
+        for (&idx, bonus) in rerank_indices.iter().zip(bonuses) {
+            candidates[idx].score += bonus;
+        }
+    }
+
+    candidates.sort_by(|a, b| b.score.total_cmp(&a.score));
+
+    // Append remaining exact whole-input lexicon matches AFTER Stage-2 reranking — both single-syllable
+    // Unihan (`shi` -> all 411 chars) AND multi-syllable homophones (`yishi` -> all 35 words) —
+    // anchored strictly below beam-ranked Chinese candidates so rare Unihan chars (`湴`, `璶`)
+    // NEVER jump ahead of common LM-scored characters (`办`, `半`, `班`, `版`, `金`, `近`)!
+    let mut has_exact_lex_matches = false;
+    if !strong_en && clean_py {
+        let exact_key = if lower.contains('\'') {
+            lower.clone()
+        } else {
+            format_preedit(&lower)
+        };
+        let exact_matches = if !zh_lex.lookup_exact(&exact_key).is_empty() {
+            zh_lex.lookup_exact(&exact_key)
+        } else {
+            zh_lex.lookup_exact(&lower)
+        };
+        if !exact_matches.is_empty() {
+            has_exact_lex_matches = true;
+            let min_beam_zh_score = candidates
+                .iter()
+                .filter(|c| c.lang != TokenLang::English && c.consumed_bytes == n)
+                .map(|c| c.score)
+                .fold(f32::INFINITY, f32::min);
+            let mut tail_entries: Vec<DecodedCandidate> = Vec::new();
+            let mut first_tail_lp: Option<f32> = None;
+            for entry in exact_matches
+                .iter()
+                .filter(|e| matches_script_mode(&e.text, cfg.script_mode))
+            {
+                if !memory.is_banned(&entry.text) && seen.insert(entry.text.clone()) {
+                    let base_lp = *first_tail_lp.get_or_insert(entry.log_prob);
+                    let score = if min_beam_zh_score.is_finite() {
+                        (min_beam_zh_score - 0.5) - (base_lp - entry.log_prob).max(0.0)
+                    } else {
+                        entry.log_prob - 3.5
+                    };
+                    tail_entries.push(DecodedCandidate {
+                        text: entry.text.clone(),
+                        tokens: vec![entry.text.clone()],
+                        score,
+                        lang: TokenLang::Chinese,
+                        consumed_bytes: n,
+                        is_prediction: false,
+                    });
+                }
+            }
+            if !tail_entries.is_empty() {
+                candidates.extend(tail_entries);
+                candidates.sort_by(|a, b| b.score.total_cmp(&a.score));
+            }
+        }
+    }
+
+    // Surface clean fragment-by-fragment prefix candidates so users can either accept the full
+    // sentence (#1) OR pick left-to-right word/character fragments just like Microsoft Pinyin / Sogou!
+    if !is_single_exact_syllable {
+        let top_full_idx = candidates
+            .iter()
+            .position(|c| c.consumed_bytes == n && c.lang != TokenLang::English && !c.is_prediction);
+        if let Some(top_idx) = top_full_idx {
+            let top_full_ref = &candidates[top_idx];
+            let top_token_ends: Vec<usize> = beams[n]
+                .iter()
+                .find(|s| s.tokens == top_full_ref.tokens)
+                .map(|s| s.token_ends.clone())
+                .unwrap_or_default();
+            let has_multi_token = top_token_ends.iter().any(|&e| e > 0 && e < n);
+
+            // Collect canonical syllable boundaries of `format_preedit(&lower)` (never splits inside a syllable).
+            let pre = format_preedit(&lower);
+            let mut syl_boundaries: Vec<usize> = Vec::new();
+            let mut byte_pos = 0usize;
+            for part in pre.split('\'') {
+                byte_pos += part.len();
+                if byte_pos < n && lower.as_bytes().get(byte_pos) == Some(&b'\'') {
+                    byte_pos += 1;
+                }
+                if byte_pos > 0 && byte_pos < n {
+                    syl_boundaries.push(byte_pos);
+                }
+            }
+
+            let allow_partial = |text: &str| -> bool {
+                !text.is_empty()
+                    && !memory.is_banned(text)
+                    && !is_mixed_script_hybrid(text)
+                    && (cfg.script_mode != ScriptMode::Simplified
+                        || !text.chars().any(is_traditional_only))
+            };
+
+            let first_syl_end = syl_boundaries.first().copied();
+
+            // Helper: collect leading-syllable (1-char) alternatives with `consumed_bytes = pos1`.
+            let collect_first_char_alts =
+                |pos1: usize, seen_set: &mut HashSet<String>| -> Vec<DecodedCandidate> {
+                    let mut out = Vec::new();
+                    let seg1 = lower[..pos1].trim_end_matches('\'');
+                    let mut push_word = |w: &str, sc: f32| {
+                        if allow_partial(w) && seen_set.insert(w.to_string()) {
+                            out.push(DecodedCandidate {
+                                text: w.to_string(),
+                                tokens: vec![w.to_string()],
+                                score: sc,
+                                lang: TokenLang::Chinese,
+                                consumed_bytes: pos1,
+                                is_prediction: false,
+                            });
+                        }
+                    };
+                    if is_valid_syllable(seg1) {
+                        for entry in zh_lex
+                            .lookup_exact(seg1)
+                            .iter()
+                            .filter(|e| matches_script_mode(&e.text, cfg.script_mode))
+                            .take(40)
+                        {
+                            push_word(&entry.text, entry.log_prob);
+                        }
+                    } else {
+                        for entry in zh_lex
+                            .lookup_abbrev(seg1)
+                            .iter()
+                            .chain(zh_lex.lookup_first_char_abbrev(seg1).iter())
+                            .filter(|e| matches_script_mode(&e.text, cfg.script_mode))
+                            .take(24)
+                        {
+                            push_word(&entry.text, entry.log_prob);
+                        }
+                    }
+                    out
+                };
+
+            if syl_boundaries.len() >= 2 || has_multi_token {
+                // Multi-syllable / multi-token input (3+ syllables or mixed ZH+EN like `zhegebugzenmefix`).
+                let top_full = candidates[top_idx].clone();
+
+                // Build ordered primary split offsets (descending length):
+                // all internal token boundaries of top-1 + 2-syllable prefix + 1-syllable prefix.
+                let mut primary_splits: Vec<usize> = top_token_ends
+                    .iter()
+                    .copied()
+                    .filter(|&e| e > 0 && e < n)
+                    .collect();
+                if let Some(&pos2) = syl_boundaries.get(1) {
+                    if !primary_splits.contains(&pos2) {
+                        primary_splits.push(pos2);
+                    }
+                }
+                if let Some(pos1) = first_syl_end {
+                    if !primary_splits.contains(&pos1) {
+                        primary_splits.push(pos1);
+                    }
+                }
+                primary_splits.sort_unstable_by(|a, b| b.cmp(a));
+                primary_splits.dedup();
+
+                let mut primary_partials: Vec<DecodedCandidate> = Vec::new();
+                for &pos in &primary_splits {
+                    // 1) If `pos` is an exact token boundary of `top_full`, slice `top_full.tokens` directly
+                    // so every fragment is 100% coherent with the #1 sentence!
+                    if let Some(tok_idx) = top_token_ends.iter().position(|&e| e == pos) {
+                        let prefix_tokens = top_full.tokens[..=tok_idx].to_vec();
+                        let joined = join_tokens(&prefix_tokens, cfg.smart_spacing);
+                        if allow_partial(&joined) && seen.insert(joined.clone()) {
+                            let lang = classify_text_lang(&joined);
+                            primary_partials.push(DecodedCandidate {
+                                text: joined,
+                                tokens: prefix_tokens,
+                                score: top_full.score,
+                                lang,
+                                consumed_bytes: pos,
+                                is_prediction: false,
+                            });
+                            continue;
+                        }
+                    }
+
+                    // 2) Otherwise take the strongest clean Chinese beam ending at `pos` (e.g. `我不`, `我`, `不好`, `不`).
+                    let mut best_for_pos: Vec<BeamState> = beams[pos]
+                        .iter()
+                        .filter(|s| {
+                            s.langs.iter().any(|l| *l == TokenLang::Chinese)
+                                && (!clean_py || s.all_exact_full)
+                        })
+                        .cloned()
+                        .collect();
+                    if best_for_pos.is_empty() {
+                        best_for_pos = beams[pos]
+                            .iter()
+                            .filter(|s| s.langs.iter().any(|l| *l == TokenLang::Chinese))
+                            .cloned()
+                            .collect();
+                    }
+                    prune_beams(&mut best_for_pos, 3);
+
+                    let mut added = false;
+                    for st in best_for_pos {
+                        let joined = join_tokens(&st.tokens, cfg.smart_spacing);
+                        if allow_partial(&joined) && seen.insert(joined.clone()) {
+                            let lang = aggregate_lang(&st.langs);
+                            primary_partials.push(DecodedCandidate {
+                                text: joined,
+                                tokens: st.tokens,
+                                score: st.score,
+                                lang,
+                                consumed_bytes: pos,
+                                is_prediction: false,
+                            });
+                            added = true;
+                            break;
+                        }
+                    }
+
+                    // 3) Fallback for 1-syllable first char if beam didn't emit a clean single char
+                    if !added && Some(pos) == first_syl_end {
+                        let seg1 = lower[..pos].trim_end_matches('\'');
+                        let first_entry = if is_valid_syllable(seg1) {
+                            zh_lex
+                                .lookup_exact(seg1)
+                                .iter()
+                                .find(|e| matches_script_mode(&e.text, cfg.script_mode) && allow_partial(&e.text))
+                        } else {
+                            zh_lex
+                                .lookup_abbrev(seg1)
+                                .iter()
+                                .chain(zh_lex.lookup_first_char_abbrev(seg1).iter())
+                                .find(|e| matches_script_mode(&e.text, cfg.script_mode) && allow_partial(&e.text))
+                        };
+                        if let Some(e) = first_entry {
+                            if seen.insert(e.text.clone()) {
+                                primary_partials.push(DecodedCandidate {
+                                    text: e.text.clone(),
+                                    tokens: vec![e.text.clone()],
+                                    score: e.log_prob,
+                                    lang: TokenLang::Chinese,
+                                    consumed_bytes: pos,
+                                    is_prediction: false,
+                                });
+                            }
+                        }
+                    }
+                }
+
+                // Collect alternative leading-word (2-syllable) fragments for Page 2+
+                let mut alt_first_words: Vec<DecodedCandidate> = Vec::new();
+                if let Some(&pos2) = syl_boundaries.get(1) {
+                    let mut b2: Vec<BeamState> = beams[pos2]
+                        .iter()
+                        .filter(|s| {
+                            s.langs.iter().any(|l| *l == TokenLang::Chinese)
+                                && (!clean_py || s.all_exact_full)
+                        })
+                        .cloned()
+                        .collect();
+                    prune_beams(&mut b2, 8);
+                    for st in b2 {
+                        let joined = join_tokens(&st.tokens, cfg.smart_spacing);
+                        if allow_partial(&joined) && seen.insert(joined.clone()) {
+                            alt_first_words.push(DecodedCandidate {
+                                text: joined,
+                                tokens: st.tokens,
+                                score: st.score,
+                                lang: aggregate_lang(&st.langs),
+                                consumed_bytes: pos2,
+                                is_prediction: false,
+                            });
+                            if alt_first_words.len() >= 8 {
+                                break;
+                            }
+                        }
+                    }
+                    // Also check direct 2-syllable exact/abbrev lexicon entries (`wb` -> `微博`, `完毕`, `文本`).
+                    let seg2_raw = lower[..pos2].trim_end_matches('\'');
+                    let seg2_pre = format_preedit(seg2_raw);
+                    let lex2: Vec<&crate::trie::WordEntry> = if clean_py {
+                        zh_lex.lookup_exact(&seg2_pre).iter().take(12).collect()
+                    } else {
+                        zh_lex
+                            .lookup_abbrev(&seg2_pre)
+                            .iter()
+                            .chain(zh_lex.lookup_first_char_abbrev(seg2_raw).iter())
+                            .take(12)
+                            .collect()
+                    };
+                    for e in lex2 {
+                        if alt_first_words.len() >= 12 {
+                            break;
+                        }
+                        if matches_script_mode(&e.text, cfg.script_mode)
+                            && allow_partial(&e.text)
+                            && seen.insert(e.text.clone())
+                        {
+                            alt_first_words.push(DecodedCandidate {
+                                text: e.text.clone(),
+                                tokens: vec![e.text.clone()],
+                                score: e.log_prob,
+                                lang: TokenLang::Chinese,
+                                consumed_bytes: pos2,
+                                is_prediction: false,
+                            });
+                        }
+                    }
+                }
+
+                // Collect alternative first-character fragments for Page 2+
+                let alt_first_chars = first_syl_end
+                    .map(|pos1| collect_first_char_alts(pos1, &mut seen))
+                    .unwrap_or_default();
+
+                // Split primary partials into Page-1 slots (up to 4: longest..shortest, always preserving
+                // first-word and first-char on Page 1 even for very long 10-word sentences!) and overflow.
+                let (page1_partials, overflow_partials) = if primary_partials.len() <= 4 {
+                    (primary_partials, Vec::new())
+                } else {
+                    let k = primary_partials.len();
+                    let mut p1 = Vec::with_capacity(4);
+                    let mut ov = Vec::with_capacity(k - 4);
+                    for (i, item) in primary_partials.into_iter().enumerate() {
+                        if i < 2 || i >= k - 2 {
+                            p1.push(item);
+                        } else {
+                            ov.push(item);
+                        }
+                    }
+                    (p1, ov)
+                };
+
+                // Separate leading predictions/overrides before `top_idx` (if any) and remaining full-span candidates.
+                let mut reordered: Vec<DecodedCandidate> = Vec::with_capacity(
+                    candidates.len()
+                        + page1_partials.len()
+                        + overflow_partials.len()
+                        + alt_first_words.len()
+                        + alt_first_chars.len(),
+                );
+                let mut remaining_full: Vec<DecodedCandidate> = Vec::new();
+                for (i, c) in candidates.into_iter().enumerate() {
+                    if i <= top_idx {
+                        reordered.push(c);
+                    } else {
+                        remaining_full.push(c);
+                    }
+                }
+
+                // Page 1 slots #2..#5: clean descending word/char fragments!
+                reordered.extend(page1_partials);
+                // Any middle fragments on very long sentences go right next
+                reordered.extend(overflow_partials);
+                // Up to 3 genuinely competitive runner-up full-sentence conversions (e.g. `我不知道我在那里`, `我是你的历史`);
+                // low-scoring/garbled full-sentence beams go to the tail behind leading word/char alternatives.
+                let mut close_full: Vec<DecodedCandidate> = Vec::new();
+                let mut tail_full: Vec<DecodedCandidate> = Vec::new();
+                for c in remaining_full {
+                    if close_full.len() < 3
+                        && c.lang != TokenLang::English
+                        && c.score >= top_full.score - 4.5
+                    {
+                        close_full.push(c);
+                    } else {
+                        tail_full.push(c);
+                    }
+                }
+                reordered.extend(close_full);
+                // Leading alternative words & single characters so user can build ANY sentence fragment-by-fragment!
+                reordered.extend(alt_first_words);
+                reordered.extend(alt_first_chars);
+                // Tail: lower-scoring full-sentence alternatives & raw ASCII fallback
+                reordered.extend(tail_full);
+
+                candidates = reordered;
+            } else if let Some(pos1) = first_syl_end {
+                // 2-syllable input (e.g. `yishi`, `nihao`, `women`):
+                // Keep ALL exact 2-syllable whole-word matches first, then expose single-char
+                // first-syllable candidates so users can always fall back to char-by-char selection!
+                let alt_first_chars = collect_first_char_alts(pos1, &mut seen);
+                if !alt_first_chars.is_empty() {
+                    // Place single-char alternatives after strong 2-syllable Chinese matches, before raw ASCII fallback.
+                    let insert_at = candidates
+                        .iter()
+                        .position(|c| c.text == raw && c.lang == TokenLang::English)
+                        .unwrap_or(candidates.len());
+                    let tail = candidates.split_off(insert_at);
+                    candidates.extend(alt_first_chars);
+                    candidates.extend(tail);
+                }
+            }
+        }
+    }
+
+    // In Traditional mode, convert Simplified Chinese/Mixed candidates to Traditional & deduplicate.
+    // (Direct `uXXXX` hex queries bypass conversion so exact codepoints are preserved.)
+    let is_hex_query = parse_unicode_hex_query(&lower).is_some();
+    if cfg.script_mode == ScriptMode::Traditional && !is_hex_query {
+        let mut dedup_seen: HashSet<String> = HashSet::new();
+        let mut converted = Vec::with_capacity(candidates.len());
+        for mut c in candidates {
+            if c.lang != TokenLang::English {
+                c.text = to_traditional(&c.text);
+                if c.text.chars().any(is_simplified_only) {
+                    continue;
+                }
+            }
+            if dedup_seen.insert(c.text.clone()) {
+                converted.push(c);
+            }
+        }
+        candidates = converted;
+    }
+
+    let effective_cap = if has_exact_lex_matches {
+        cfg.max_candidates.max(2048)
+    } else {
+        cfg.max_candidates
+    };
+    candidates.truncate(effective_cap);
+    candidates
+}
+
+fn add_chinese_word_edges(
+    syl_dag: &[Vec<crate::pinyin::SyllableEdge>],
+    n: usize,
+    is_single_exact_syllable: bool,
+    zh_lex: &PinyinLexicon,
+    memory: &PersonalMemory,
+    fuzzy: &FuzzyConfig,
+    script_mode: ScriptMode,
+    edges: &mut [Vec<LatticeEdge>],
+) {
+    let allow_edge = |text: &str| -> bool {
+        match script_mode {
+            // In Simplified mode, block Traditional-only chars right at the lattice level!
+            ScriptMode::Simplified => !text.chars().any(is_traditional_only),
+            // In Traditional mode, decode with Simplified phrases (converted post-decode) plus Traditional chars.
+            ScriptMode::Traditional => !is_mixed_script_hybrid(text),
+            // In Both mode, allow both S and T edges (mixed hybrids are stripped at beam output).
+            ScriptMode::Both => !is_mixed_script_hybrid(text),
+        }
+    };
+    // Explore 1..=4 syllable chains starting at each byte offset.
+    // When the entire input is ONE exact valid syllable without an apostrophe (e.g. `ban`, `jin`, `wang`, `fang`),
+    // only emit exact/fuzzy single-syllable edges covering `0..n` so it NEVER splits into `ba+n` / `ji+n` / `wan+g`!
+    let start_limit = if is_single_exact_syllable { 1 } else { n };
+    for start in 0..start_limit {
+        if syl_dag[start].is_empty() {
+            continue;
+        }
+        let mut stack: Vec<(usize, Vec<String>, Vec<SyllableKind>, f32)> = Vec::new();
+        for e in &syl_dag[start] {
+            if is_single_exact_syllable && (e.end != n || e.kind != SyllableKind::Exact) {
+                continue;
+            }
+            stack.push((e.end, vec![e.text.clone()], vec![e.kind.clone()], e.cost));
+        }
+
+        while let Some((end, syls, kinds, cost)) = stack.pop() {
+            let has_abbrev = kinds.iter().any(|k| *k == SyllableKind::InitialAbbrev);
+            let has_tail = kinds.last() == Some(&SyllableKind::TailPrefix);
+
+            if !has_abbrev && !has_tail {
+                let is_exact_full = !kinds.iter().any(|k| *k == SyllableKind::TypoCorrection);
+                // Exact syllable chain (+ fuzzy expansion for 1–2 syllable words)
+                let key = syls.join("'");
+                let exact_take = if is_single_exact_syllable || (start == 0 && end == n) {
+                    12
+                } else {
+                    5
+                };
+                for entry in zh_lex
+                    .lookup_exact(&key)
+                    .iter()
+                    .filter(|e| allow_edge(&e.text))
+                    .take(exact_take)
+                {
+                    push_lattice_edge(
+                        &mut edges[start],
+                        end,
+                        entry.text.clone(),
+                        TokenLang::Chinese,
+                        entry.log_prob + cost + multi_syl_bonus(syls.len()),
+                        is_exact_full,
+                        false,
+                    );
+                }
+                for (word, boost) in memory.lookup_pinyin_override(&key) {
+                    if allow_edge(&word) {
+                        push_lattice_edge(
+                            &mut edges[start],
+                            end,
+                            word,
+                            TokenLang::Chinese,
+                            boost + 3.5 + cost + multi_syl_bonus(syls.len()),
+                            is_exact_full,
+                            false,
+                        );
+                    }
+                }
+
+                // Fuzzy expansion for single syllables
+                if syls.len() == 1 {
+                    for (alt, fcost) in fuzzy.expand(&syls[0]).into_iter().skip(1) {
+                        for entry in zh_lex
+                            .lookup_exact(&alt)
+                            .iter()
+                            .filter(|e| allow_edge(&e.text))
+                            .take(4)
+                        {
+                            push_lattice_edge(
+                                &mut edges[start],
+                                end,
+                                entry.text.clone(),
+                                TokenLang::Chinese,
+                                entry.log_prob + cost + fcost,
+                                false,
+                                false,
+                            );
+                        }
+                    }
+                }
+            } else if has_tail && !has_abbrev {
+                let prefix_refs: Vec<&str> = syls[..syls.len() - 1].iter().map(|s| s.as_str()).collect();
+                let tail = syls.last().unwrap();
+                for entry in zh_lex
+                    .lookup_tail_prefix(&prefix_refs, tail, 6)
+                    .into_iter()
+                    .filter(|e| allow_edge(&e.text))
+                {
+                    push_lattice_edge(
+                        &mut edges[start],
+                        end,
+                        entry.text,
+                        TokenLang::Chinese,
+                        entry.log_prob + cost + multi_syl_bonus(syls.len().saturating_sub(1)),
+                        false,
+                        true,
+                    );
+                }
+            } else if has_abbrev && !has_tail {
+                // Abbreviated initial lookup (`sh'm` or `sm` -> `什么`).
+                // Penalize 1-char initial abbrevs slightly so real 2-char words (`ls` -> `老师`)
+                // beat random 1+1 char combos (`了` + `是`).
+                let single_abbrev_pen = if syls.len() == 1 { -0.95 } else { 0.0 };
+                let abbrev_key = syls.join("'");
+                for entry in zh_lex
+                    .lookup_abbrev(&abbrev_key)
+                    .iter()
+                    .filter(|e| allow_edge(&e.text))
+                    .take(4)
+                {
+                    push_lattice_edge(
+                        &mut edges[start],
+                        end,
+                        entry.text.clone(),
+                        TokenLang::Chinese,
+                        entry.log_prob + cost + single_abbrev_pen + multi_syl_bonus(syls.len()),
+                        false,
+                        true,
+                    );
+                }
+                if syls.iter().all(|s| s.len() == 1) {
+                    let compact: String = syls.iter().map(|s| s.as_str()).collect();
+                    for entry in zh_lex
+                        .lookup_first_char_abbrev(&compact)
+                        .iter()
+                        .filter(|e| allow_edge(&e.text))
+                        .take(4)
+                    {
+                        push_lattice_edge(
+                            &mut edges[start],
+                            end,
+                            entry.text.clone(),
+                            TokenLang::Chinese,
+                            entry.log_prob + cost + single_abbrev_pen + multi_syl_bonus(syls.len()),
+                            false,
+                            true,
+                        );
+                    }
+                }
+            }
+
+            // Continue extending up to 4 syllables if not at tail prefix (skip for single exact syllable).
+            let typo_count = kinds.iter().filter(|k| **k == SyllableKind::TypoCorrection).count();
+            if !is_single_exact_syllable && syls.len() < 4 && !has_tail && end < n {
+                for next_e in &syl_dag[end] {
+                    // Don't mix full and abbrev wildly unless needed; keep branching tight.
+                    if has_abbrev && next_e.kind == SyllableKind::Exact && syls.len() >= 2 {
+                        continue;
+                    }
+                    // At most 1 typo-corrected syllable per multi-syllable word edge to keep DAG fast!
+                    if next_e.kind == SyllableKind::TypoCorrection && (typo_count >= 1 || has_abbrev) {
+                        continue;
+                    }
+                    let mut next_syls = syls.clone();
+                    next_syls.push(next_e.text.clone());
+                    let mut next_kinds = kinds.clone();
+                    next_kinds.push(next_e.kind.clone());
+                    stack.push((next_e.end, next_syls, next_kinds, cost + next_e.cost));
+                }
+            }
+        }
+        // Keep per-position outgoing Chinese edges tightly pruned so 100K+ dicts stay fast.
+        if edges[start].len() > 20 {
+            edges[start].sort_by(|a, b| b.base_score.total_cmp(&a.base_score));
+            edges[start].truncate(20);
+        }
+    }
+}
+
+fn add_english_edges(
+    raw: &str,
+    lower: &str,
+    strong_en: bool,
+    clean_py: bool,
+    app: AppContext,
+    en_trie: &EnglishTrie,
+    memory: &PersonalMemory,
+    edges: &mut [Vec<LatticeEdge>],
+) {
+    let n = raw.len();
+    let app_en_bonus = match app {
+        AppContext::Code => 0.85,
+        AppContext::Chat => 0.25,
+        AppContext::Document | AppContext::General => -0.15,
+    };
+
+    for start in 0..n {
+        if raw.as_bytes()[start] == b'\'' {
+            continue;
+        }
+        let max_len = (n - start).min(24);
+        for len in 2..=max_len {
+            let end = start + len;
+            let slice_raw = &raw[start..end];
+            let slice_low = &lower[start..end];
+            if slice_raw.contains('\'') {
+                break;
+            }
+
+            if let Some(entry) = en_trie.lookup_exact(slice_low) {
+                let text = preserve_case_if_needed(slice_raw, &entry.text);
+                // Penalize short 2-3 char English words that collide with common Pinyin (e.g. `can`, `hen`, `man`, `ban`, `fan`, `dan`, `shi`...)
+                // and 2-char lowercase consonant-only fragments inside longer jianpin strings (e.g. `ls` inside `wsndls`),
+                // unless the whole buffer looks English or it's an uppercase/standalone acronym (`PR`, `AI`, `UI`, `ls`).
+                let collides_with_pinyin = !strong_en && is_clean_pinyin_sequence(slice_low);
+                let is_embedded_consonant_abbrev = len == 2
+                    && n > 2
+                    && !strong_en
+                    && !slice_raw.bytes().any(|b| b.is_ascii_uppercase())
+                    && !slice_low
+                        .bytes()
+                        .any(|b| matches!(b, b'a' | b'e' | b'i' | b'o' | b'u' | b'y'));
+                let collision_penalty = if is_embedded_consonant_abbrev {
+                    -4.5
+                } else if collides_with_pinyin && len <= 4 {
+                    -2.4
+                } else if collides_with_pinyin {
+                    -1.2
+                } else {
+                    0.9
+                };
+                let whole_bonus = if start == 0 && end == n && strong_en {
+                    1.6
+                } else if start == 0 && end == n && !clean_py {
+                    0.8
+                } else {
+                    0.0
+                };
+                // Reward consuming more characters in one clean English word.
+                let length_bonus = (len as f32 - 1.5).max(0.0) * 0.45;
+                push_lattice_edge(
+                    &mut edges[start],
+                    end,
+                    text,
+                    TokenLang::English,
+                    entry.log_prob + app_en_bonus + collision_penalty + whole_bonus + length_bonus,
+                    true,
+                    false,
+                );
+            } else if memory.has_english_word(slice_low) {
+                push_lattice_edge(
+                    &mut edges[start],
+                    end,
+                    slice_raw.to_string(),
+                    TokenLang::English,
+                    -1.2 + app_en_bonus + (len as f32) * 0.4,
+                    true,
+                    false,
+                );
+            }
+        }
+
+        // If the entire remaining span from `start..n` is strongly English/code, allow a direct edge.
+        let tail_raw = &raw[start..n];
+        if tail_raw.len() >= 2 && looks_strongly_english_or_code(tail_raw) && !tail_raw.contains('\'') {
+            push_lattice_edge(
+                &mut edges[start],
+                n,
+                tail_raw.to_string(),
+                TokenLang::English,
+                -2.6 + app_en_bonus,
+                true,
+                false,
+            );
+        }
+    }
+}
+
+fn multi_syl_bonus(syl_count: usize) -> f32 {
+    match syl_count {
+        0 | 1 => 0.0,
+        2 => 1.15,
+        3 => 2.1,
+        _ => 2.8,
+    }
+}
+
+fn push_lattice_edge(
+    list: &mut Vec<LatticeEdge>,
+    end: usize,
+    text: String,
+    lang: TokenLang,
+    base_score: f32,
+    is_exact_full: bool,
+    is_abbrev_or_tail: bool,
+) {
+    if let Some(existing) = list.iter_mut().find(|e| e.end == end && e.text == text) {
+        if base_score > existing.base_score {
+            existing.base_score = base_score;
+            existing.is_exact_full = is_exact_full;
+            existing.is_abbrev_or_tail = is_abbrev_or_tail;
+        }
+        return;
+    }
+    list.push(LatticeEdge {
+        end,
+        text,
+        lang,
+        base_score,
+        is_exact_full,
+        is_abbrev_or_tail,
+    });
+}
+
+fn prune_beams(beams: &mut Vec<BeamState>, width: usize) {
+    beams.sort_by(|a, b| b.score.total_cmp(&a.score));
+    let mut seen: HashSet<String> = HashSet::new();
+    beams.retain(|b| seen.insert(b.tokens.join("\x1f")));
+    if beams.len() > width {
+        beams.truncate(width);
+    }
+}
+
+fn prev_token<'a>(left: &'a [String], cur: &'a [String], back: usize) -> Option<&'a str> {
+    if cur.len() >= back {
+        Some(cur[cur.len() - back].as_str())
+    } else {
+        let rem = back - cur.len();
+        if left.len() >= rem {
+            Some(left[left.len() - rem].as_str())
+        } else {
+            None
+        }
+    }
+}
+
+pub fn join_tokens(tokens: &[String], smart_spacing: bool) -> String {
+    if tokens.is_empty() {
+        return String::new();
+    }
+    if !smart_spacing {
+        return tokens.concat();
+    }
+    let mut out = String::new();
+    for tok in tokens {
+        if !out.is_empty() && !tok.is_empty() {
+            let prev_c = out.chars().last().unwrap();
+            let next_c = tok.chars().next().unwrap();
+            let prev_ascii = prev_c.is_ascii_alphanumeric();
+            let next_ascii = next_c.is_ascii_alphanumeric();
+            let prev_cjk = is_cjk(prev_c);
+            let next_cjk = is_cjk(next_c);
+            if (prev_ascii && next_ascii) || (prev_cjk && next_ascii) || (prev_ascii && next_cjk) {
+                out.push(' ');
+            }
+        }
+        out.push_str(tok);
+    }
+    out
+}
+
+/// Returns `true` for any Unicode CJK Unified Ideograph across BMP and Extensions A–J,
+/// CJK Compatibility Ideographs, and `〇` (`U+3007`).
+pub fn is_cjk(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3007            // 〇 (IDEOGRAPHIC NUMBER ZERO)
+        | 0x3400..=0x4DBF // CJK Unified Ideographs Extension A
+        | 0x4E00..=0x9FFF // CJK Unified Ideographs (BMP)
+        | 0xF900..=0xFAFF // CJK Compatibility Ideographs
+        | 0x20000..=0x2A6DF // Extension B
+        | 0x2A700..=0x2B73F // Extension C
+        | 0x2B740..=0x2B81F // Extension D
+        | 0x2B820..=0x2CEAF // Extension E
+        | 0x2CEB0..=0x2EBEF // Extension F
+        | 0x2EBF0..=0x2EE5F // Extension I
+        | 0x2F800..=0x2FA1F // CJK Compatibility Ideographs Supplement
+        | 0x30000..=0x3134F // Extension G (includes 𰻞 U+30EDE, 𰻝 U+30EDD)
+        | 0x31350..=0x323AF // Extension H
+        | 0x323B0..=0x3347F // Extension J
+    )
+}
+
+fn parse_unicode_hex_query(lower: &str) -> Option<char> {
+    let hex = lower.strip_prefix('u')?;
+    if !(4..=6).contains(&hex.len()) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let cp = u32::from_str_radix(hex, 16).ok()?;
+    let ch = char::from_u32(cp)?;
+    if ch.is_control() {
+        return None;
+    }
+    Some(ch)
+}
+
+fn aggregate_lang(langs: &[TokenLang]) -> TokenLang {
+    let has_zh = langs.contains(&TokenLang::Chinese);
+    let has_en = langs.contains(&TokenLang::English);
+    match (has_zh, has_en) {
+        (true, true) => TokenLang::Mixed,
+        (true, false) => TokenLang::Chinese,
+        (false, true) => TokenLang::English,
+        (false, false) => TokenLang::Chinese,
+    }
+}
+
+pub fn classify_text_lang(text: &str) -> TokenLang {
+    let has_zh = text.chars().any(is_cjk);
+    let has_en = text.chars().any(|c| c.is_ascii_alphabetic());
+    match (has_zh, has_en) {
+        (true, true) => TokenLang::Mixed,
+        (false, true) => TokenLang::English,
+        _ => TokenLang::Chinese,
+    }
+}
+
+fn preserve_case_if_needed(raw: &str, dict_word: &str) -> String {
+    if raw.bytes().any(|b| b.is_ascii_uppercase()) {
+        if raw.len() == dict_word.len() {
+            raw.to_string()
+        } else {
+            // Preserve leading capital if user typed capitalized prefix (`Hello`)
+            let mut chars = dict_word.chars();
+            match chars.next() {
+                Some(first) if raw.starts_with(|c: char| c.is_ascii_uppercase()) => {
+                    format!("{}{}", first.to_ascii_uppercase(), chars.as_str())
+                }
+                _ => dict_word.to_string(),
+            }
+        }
+    } else {
+        dict_word.to_string()
+    }
+}

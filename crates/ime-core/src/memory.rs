@@ -1,0 +1,615 @@
+//! 3-Layer Adaptive Personal Learner:
+//! 1. Commit-time dynamic lexicon & unigram/bigram/trigram cache with exponential time decay
+//! 2. Active negative feedback (skip/backspace demotion + `Ctrl+Del` ban list)
+//! 3. Continuous Neural Cache (kNN-LM ring buffer over INT8 context vectors) + per-app profiles
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io;
+use std::path::Path;
+
+use crate::lm::CONTEXT_EMBED_DIM;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AppContext {
+    General,
+    Chat,
+    Code,
+    Document,
+}
+
+impl AppContext {
+    /// Map a Windows executable name (e.g. `Code.exe`, `WeChat.exe`) to an `AppContext`.
+    pub fn from_process_name(proc_name: &str) -> Self {
+        let lower = proc_name.to_ascii_lowercase();
+        let exe = lower.rsplit(['\\', '/']).next().unwrap_or(&lower);
+        match exe {
+            "code.exe" | "windowsterminal.exe" | "wt.exe" | "pwsh.exe" | "powershell.exe"
+            | "cmd.exe" | "devenv.exe" | "idea64.exe" | "clion64.exe" | "rustrover64.exe"
+            | "cursor.exe" | "zed.exe" | "neovide.exe" => AppContext::Code,
+            "wechat.exe" | "weixin.exe" | "qq.exe" | "discord.exe" | "slack.exe"
+            | "telegram.exe" | "teams.exe" | "ms-teams.exe" | "feishu.exe" | "lark.exe"
+            | "dingtalk.exe" => AppContext::Chat,
+            "winword.exe" | "wps.exe" | "notion.exe" | "obsidian.exe" | "onenote.exe"
+            | "outlook.exe" | "thunderbird.exe" => AppContext::Document,
+            _ => AppContext::General,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AppContext::General => "general",
+            AppContext::Chat => "chat",
+            AppContext::Code => "code",
+            AppContext::Document => "document",
+        }
+    }
+
+    pub fn from_str_tag(s: &str) -> Self {
+        match s {
+            "chat" => AppContext::Chat,
+            "code" => AppContext::Code,
+            "document" | "doc" => AppContext::Document,
+            _ => AppContext::General,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct DecayedStat {
+    count: f32,
+    last_tick: u64,
+}
+
+impl DecayedStat {
+    fn decayed(&self, now_tick: u64, half_life_ticks: f32) -> f32 {
+        let age = now_tick.saturating_sub(self.last_tick) as f32;
+        self.count * (-age * std::f32::consts::LN_2 / half_life_ticks).exp()
+    }
+
+    fn bump(&mut self, now_tick: u64, half_life_ticks: f32, delta: f32) {
+        self.count = self.decayed(now_tick, half_life_ticks) + delta;
+        self.last_tick = now_tick;
+    }
+}
+
+#[derive(Debug, Clone)]
+struct KnnEntry {
+    vec: [i8; CONTEXT_EMBED_DIM],
+    token: String,
+    app: AppContext,
+    tick: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct PersonalMemory {
+    tick: u64,
+    half_life_ticks: f32,
+
+    /// Custom user pinyin/shortcut -> word overrides (learned immediately on commit or manual teach).
+    pinyin_overrides: HashMap<String, HashMap<String, DecayedStat>>,
+    /// Learned English words / identifiers (lowercased key -> display word).
+    english_words: HashMap<String, String>,
+
+    /// Personal unigrams, bigrams, trigrams with exponential time decay.
+    unigrams: HashMap<String, DecayedStat>,
+    bigrams: HashMap<String, HashMap<String, DecayedStat>>,
+    trigrams: HashMap<String, HashMap<String, DecayedStat>>,
+
+    /// Per-app word preference counters: `(AppContext, word) -> DecayedStat`.
+    app_prefs: HashMap<(AppContext, String), DecayedStat>,
+
+    /// Layer 2: Active negative feedback (context-specific demotions + permanent ban list).
+    demotions: HashMap<(String, String), f32>,
+    banned: HashSet<String>,
+
+    /// Layer 3: Continuous Neural Cache (kNN-LM ring buffer).
+    knn_ring: Vec<KnnEntry>,
+    knn_capacity: usize,
+    knn_write_idx: usize,
+}
+
+impl Default for PersonalMemory {
+    fn default() -> Self {
+        Self::new(4096)
+    }
+}
+
+impl PersonalMemory {
+    pub fn new(knn_capacity: usize) -> Self {
+        Self {
+            tick: 1,
+            half_life_ticks: 600.0,
+            pinyin_overrides: HashMap::new(),
+            english_words: HashMap::new(),
+            unigrams: HashMap::new(),
+            bigrams: HashMap::new(),
+            trigrams: HashMap::new(),
+            app_prefs: HashMap::new(),
+            demotions: HashMap::new(),
+            banned: HashSet::new(),
+            knn_ring: Vec::with_capacity(knn_capacity.min(4096)),
+            knn_capacity: knn_capacity.max(64),
+            knn_write_idx: 0,
+        }
+    }
+
+    /// Explicitly teach a custom pinyin/code -> word mapping (e.g., `zhitype` -> `智打`).
+    pub fn teach_word(&mut self, pinyin_key: &str, word: &str) {
+        self.tick += 1;
+        let key = pinyin_key.to_ascii_lowercase().replace(' ', "'");
+        let now = self.tick;
+        let hl = self.half_life_ticks;
+        self.banned.remove(word);
+        self.pinyin_overrides
+            .entry(key)
+            .or_default()
+            .entry(word.to_string())
+            .and_modify(|s| s.bump(now, hl, 3.0))
+            .or_insert(DecayedStat {
+                count: 3.0,
+                last_tick: now,
+            });
+        self.unigrams
+            .entry(word.to_string())
+            .and_modify(|s| s.bump(now, hl, 2.0))
+            .or_insert(DecayedStat {
+                count: 2.0,
+                last_tick: now,
+            });
+        if word.bytes().all(|b| b.is_ascii_graphic()) && word.len() >= 2 {
+            self.english_words
+                .insert(word.to_ascii_lowercase(), word.to_string());
+        }
+    }
+
+    /// Record a committed sequence of tokens (updates Layer 1 adaptive N-grams, per-app stats,
+    /// and Layer 3 continuous kNN neural cache immediately).
+    pub fn record_commit(
+        &mut self,
+        raw_input: Option<&str>,
+        committed_text: &str,
+        tokens: &[String],
+        left_context: &[String],
+        app: AppContext,
+        context_vec: [i8; CONTEXT_EMBED_DIM],
+    ) {
+        self.tick += 1;
+        let now = self.tick;
+        let hl = self.half_life_ticks;
+
+        // If user explicitly committed a word, remove any previous ban/demotion for it.
+        self.banned.remove(committed_text);
+
+        if let Some(raw) = raw_input {
+            let key = raw.to_ascii_lowercase().replace(' ', "'");
+            if !key.is_empty() && !committed_text.is_empty() {
+                self.pinyin_overrides
+                    .entry(key)
+                    .or_default()
+                    .entry(committed_text.to_string())
+                    .and_modify(|s| s.bump(now, hl, 1.5))
+                    .or_insert(DecayedStat {
+                        count: 1.5,
+                        last_tick: now,
+                    });
+            }
+        }
+
+        // Update unigrams, bigrams, trigrams, per-app preferences across committed tokens.
+        let mut rolling: Vec<String> = left_context.to_vec();
+        let effective_tokens: Vec<String> = if tokens.is_empty() {
+            vec![committed_text.to_string()]
+        } else {
+            tokens.to_vec()
+        };
+
+        for tok in &effective_tokens {
+            if tok.is_empty() {
+                continue;
+            }
+            if tok.bytes().all(|b| b.is_ascii_graphic()) && tok.len() >= 2 {
+                self.english_words
+                    .insert(tok.to_ascii_lowercase(), tok.clone());
+            }
+
+            self.unigrams
+                .entry(tok.clone())
+                .and_modify(|s| s.bump(now, hl, 1.0))
+                .or_insert(DecayedStat {
+                    count: 1.0,
+                    last_tick: now,
+                });
+
+            self.app_prefs
+                .entry((app, tok.clone()))
+                .and_modify(|s| s.bump(now, hl, 1.0))
+                .or_insert(DecayedStat {
+                    count: 1.0,
+                    last_tick: now,
+                });
+
+            if let Some(prev1) = rolling.last() {
+                self.bigrams
+                    .entry(prev1.clone())
+                    .or_default()
+                    .entry(tok.clone())
+                    .and_modify(|s| s.bump(now, hl, 1.5))
+                    .or_insert(DecayedStat {
+                        count: 1.5,
+                        last_tick: now,
+                    });
+                // Clear any demotion for `(prev1, tok)` since user intentionally chose it.
+                self.demotions.remove(&(prev1.clone(), tok.clone()));
+            }
+
+            if rolling.len() >= 2 {
+                let prev2 = &rolling[rolling.len() - 2];
+                let prev1 = &rolling[rolling.len() - 1];
+                let tkey = format!("{prev2}\x1f{prev1}");
+                self.trigrams
+                    .entry(tkey)
+                    .or_default()
+                    .entry(tok.clone())
+                    .and_modify(|s| s.bump(now, hl, 2.0))
+                    .or_insert(DecayedStat {
+                        count: 2.0,
+                        last_tick: now,
+                    });
+            }
+
+            rolling.push(tok.clone());
+        }
+
+        // Also record the whole committed phrase as a transition from `left_context.last()`
+        // when it's a multi-token phrase (so proactive prediction can suggest whole recurring phrases!).
+        if effective_tokens.len() > 1 {
+            if let Some(prev1) = left_context.last() {
+                self.bigrams
+                    .entry(prev1.clone())
+                    .or_default()
+                    .entry(committed_text.to_string())
+                    .and_modify(|s| s.bump(now, hl, 1.2))
+                    .or_insert(DecayedStat {
+                        count: 1.2,
+                        last_tick: now,
+                    });
+            }
+        }
+
+        // Push into Layer 3 kNN Neural Cache ring buffer ONLY when there is actual left context
+        // (never pollute kNN continuations with start-of-sentence commits after empty context!).
+        if !left_context.is_empty() {
+            let entry = KnnEntry {
+                vec: context_vec,
+                token: committed_text.to_string(),
+                app,
+                tick: now,
+            };
+            if self.knn_ring.len() < self.knn_capacity {
+                self.knn_ring.push(entry);
+            } else {
+                self.knn_ring[self.knn_write_idx] = entry;
+                self.knn_write_idx = (self.knn_write_idx + 1) % self.knn_capacity;
+            }
+        }
+    }
+
+    /// Layer 2: Record that candidate #1 (`skipped`) was rejected in favor of another choice
+    /// (or immediately backspaced).
+    pub fn record_skip(&mut self, prev1: Option<&str>, skipped: &str) {
+        let ctx = prev1.unwrap_or("").to_string();
+        let pen = self.demotions.entry((ctx, skipped.to_string())).or_insert(0.0);
+        *pen = (*pen + 1.1).min(6.0);
+    }
+
+    /// Layer 2: Permanently ban/forget a candidate (`Ctrl+Del` hotkey).
+    pub fn ban_candidate(&mut self, word: &str) {
+        self.banned.insert(word.to_string());
+        self.unigrams.remove(word);
+        for map in self.pinyin_overrides.values_mut() {
+            map.remove(word);
+        }
+        for map in self.bigrams.values_mut() {
+            map.remove(word);
+        }
+        for map in self.trigrams.values_mut() {
+            map.remove(word);
+        }
+        self.knn_ring.retain(|e| e.token != word);
+    }
+
+    pub fn unban_candidate(&mut self, word: &str) {
+        self.banned.remove(word);
+    }
+
+    pub fn is_banned(&self, word: &str) -> bool {
+        self.banned.contains(word)
+    }
+
+    pub fn has_english_word(&self, lower: &str) -> bool {
+        self.english_words.contains_key(lower)
+    }
+
+    pub fn lookup_pinyin_override(&self, key: &str) -> Vec<(String, f32)> {
+        let Some(map) = self.pinyin_overrides.get(key) else {
+            return Vec::new();
+        };
+        let mut out: Vec<(String, f32)> = map
+            .iter()
+            .filter(|(w, _)| !self.banned.contains(w.as_str()))
+            .map(|(w, stat)| {
+                let eff = stat.decayed(self.tick, self.half_life_ticks);
+                // Convert count into a strong log-prob bonus.
+                let score = -1.2 + (1.0 + eff).ln() * 1.4;
+                (w.clone(), score)
+            })
+            .collect();
+        out.sort_by(|a, b| b.1.total_cmp(&a.1));
+        out
+    }
+
+    /// Compute combined personal adaptation bonus/penalty for a candidate token in context.
+    pub fn score_candidate(
+        &self,
+        prev2: Option<&str>,
+        prev1: Option<&str>,
+        word: &str,
+        app: AppContext,
+    ) -> f32 {
+        let mut bonus = 0.0f32;
+
+        if let Some(stat) = self.unigrams.get(word) {
+            let eff = stat.decayed(self.tick, self.half_life_ticks);
+            bonus += (1.0 + eff).ln() * 0.45;
+        }
+
+        if let Some(stat) = self.app_prefs.get(&(app, word.to_string())) {
+            let eff = stat.decayed(self.tick, self.half_life_ticks);
+            bonus += (1.0 + eff).ln() * 0.55;
+        }
+
+        if let Some(p1) = prev1 {
+            if let Some(map) = self.bigrams.get(p1) {
+                if let Some(stat) = map.get(word) {
+                    let eff = stat.decayed(self.tick, self.half_life_ticks);
+                    bonus += (1.0 + eff).ln() * 1.15;
+                }
+            }
+            if let Some(&dem) = self.demotions.get(&(p1.to_string(), word.to_string())) {
+                bonus -= dem;
+            }
+        }
+        if let Some(&global_dem) = self.demotions.get(&(String::new(), word.to_string())) {
+            bonus -= global_dem * 0.6;
+        }
+
+        if let (Some(p2), Some(p1)) = (prev2, prev1) {
+            let tkey = format!("{p2}\x1f{p1}");
+            if let Some(map) = self.trigrams.get(&tkey) {
+                if let Some(stat) = map.get(word) {
+                    let eff = stat.decayed(self.tick, self.half_life_ticks);
+                    bonus += (1.0 + eff).ln() * 1.5;
+                }
+            }
+        }
+
+        bonus
+    }
+
+    /// Predict next tokens from personal Layer 1 N-grams + Layer 3 kNN Neural Cache.
+    pub fn predict_next(
+        &self,
+        prev2: Option<&str>,
+        prev1: Option<&str>,
+        context_vec: &[i8; CONTEXT_EMBED_DIM],
+        app: AppContext,
+        limit: usize,
+    ) -> Vec<(String, f32)> {
+        let mut scores: HashMap<String, f32> = HashMap::new();
+
+        // Layer 1: Personal trigrams & bigrams
+        if let (Some(p2), Some(p1)) = (prev2, prev1) {
+            let tkey = format!("{p2}\x1f{p1}");
+            if let Some(map) = self.trigrams.get(&tkey) {
+                for (w, stat) in map {
+                    if self.banned.contains(w) {
+                        continue;
+                    }
+                    let eff = stat.decayed(self.tick, self.half_life_ticks);
+                    if eff > 0.05 {
+                        *scores.entry(w.clone()).or_insert(-2.5) += (1.0 + eff).ln() * 1.6 + 1.1;
+                    }
+                }
+            }
+        }
+
+        if let Some(p1) = prev1 {
+            if let Some(map) = self.bigrams.get(p1) {
+                for (w, stat) in map {
+                    if self.banned.contains(w) {
+                        continue;
+                    }
+                    let eff = stat.decayed(self.tick, self.half_life_ticks);
+                    if eff > 0.05 {
+                        *scores.entry(w.clone()).or_insert(-2.5) += (1.0 + eff).ln() * 1.2 + 0.7;
+                    }
+                }
+            }
+        }
+
+        // Layer 3: Continuous kNN Neural Cache (fast integer dot-product over ring buffer)
+        if !self.knn_ring.is_empty() && (prev1.is_some() || prev2.is_some()) {
+            let mut knn_hits: HashMap<&str, f32> = HashMap::new();
+            for entry in &self.knn_ring {
+                if self.banned.contains(&entry.token) {
+                    continue;
+                }
+                let dot: i32 = entry
+                    .vec
+                    .iter()
+                    .zip(context_vec.iter())
+                    .map(|(&a, &b)| (a as i32) * (b as i32))
+                    .sum();
+                // Normalized cosine similarity in [-1.0, 1.0] (vectors scaled to norm ~120 => max dot ~14400).
+                // Use a strict high-similarity gate (> 0.84) so folded Transformer hidden states
+                // only boost genuinely matching contexts and never bleed across unrelated sentences.
+                let sim = (dot as f32) / 14400.0;
+                if sim > 0.84 {
+                    let age = self.tick.saturating_sub(entry.tick) as f32;
+                    let recency = (-age / self.half_life_ticks).exp();
+                    let app_mult = if entry.app == app { 1.25 } else { 0.85 };
+                    let contrib = ((sim - 0.84) * 5.0) * recency * app_mult;
+                    *knn_hits.entry(entry.token.as_str()).or_insert(0.0) += contrib;
+                }
+            }
+            for (tok, weight) in knn_hits {
+                *scores.entry(tok.to_string()).or_insert(-3.2) += weight.min(1.4);
+            }
+        }
+
+        // Apply Layer 2 demotions
+        if let Some(p1) = prev1 {
+            for (w, s) in &mut scores {
+                if let Some(&dem) = self.demotions.get(&(p1.to_string(), w.clone())) {
+                    *s -= dem;
+                }
+            }
+        }
+
+        let mut out: Vec<(String, f32)> = scores.into_iter().collect();
+        out.sort_by(|a, b| b.1.total_cmp(&a.1));
+        out.truncate(limit);
+        out
+    }
+
+    pub fn stats_summary(&self) -> (usize, usize, usize, usize) {
+        (
+            self.unigrams.len(),
+            self.bigrams.values().map(|m| m.len()).sum(),
+            self.knn_ring.len(),
+            self.banned.len(),
+        )
+    }
+
+    /// Save personal memory cleanly to a human-readable UTF-8 file (crash-safe atomic write via temp).
+    pub fn save_to_file(&self, path: &Path) -> io::Result<()> {
+        let mut out = String::new();
+        out.push_str(&format!("VERSION\t1\t{}\n", self.tick));
+        for (py, words) in &self.pinyin_overrides {
+            for (w, stat) in words {
+                out.push_str(&format!("PY\t{py}\t{w}\t{:.4}\t{}\n", stat.count, stat.last_tick));
+            }
+        }
+        for (w, stat) in &self.unigrams {
+            out.push_str(&format!("U\t{w}\t{:.4}\t{}\n", stat.count, stat.last_tick));
+        }
+        for (p1, nexts) in &self.bigrams {
+            for (w, stat) in nexts {
+                out.push_str(&format!("B\t{p1}\t{w}\t{:.4}\t{}\n", stat.count, stat.last_tick));
+            }
+        }
+        for (k, nexts) in &self.trigrams {
+            for (w, stat) in nexts {
+                out.push_str(&format!("T\t{k}\t{w}\t{:.4}\t{}\n", stat.count, stat.last_tick));
+            }
+        }
+        for ((app, w), stat) in &self.app_prefs {
+            out.push_str(&format!(
+                "A\t{}\t{w}\t{:.4}\t{}\n",
+                app.as_str(),
+                stat.count,
+                stat.last_tick
+            ));
+        }
+        for ((ctx, w), pen) in &self.demotions {
+            out.push_str(&format!("D\t{ctx}\t{w}\t{pen:.4}\n"));
+        }
+        for w in &self.banned {
+            out.push_str(&format!("BAN\t{w}\n"));
+        }
+
+        let tmp = path.with_extension("ime-mem.tmp");
+        fs::write(&tmp, out)?;
+        fs::rename(&tmp, path)?;
+        Ok(())
+    }
+
+    pub fn load_from_file(path: &Path) -> io::Result<Self> {
+        let content = fs::read_to_string(path)?;
+        let mut mem = Self::default();
+        for line in content.lines() {
+            let parts: Vec<&str> = line.split('\t').collect();
+            match parts.as_slice() {
+                ["VERSION", "1", tick] => {
+                    mem.tick = tick.parse().unwrap_or(1);
+                }
+                ["PY", py, w, cnt, lt] => {
+                    mem.pinyin_overrides
+                        .entry((*py).to_string())
+                        .or_default()
+                        .insert(
+                            (*w).to_string(),
+                            DecayedStat {
+                                count: cnt.parse().unwrap_or(1.0),
+                                last_tick: lt.parse().unwrap_or(1),
+                            },
+                        );
+                }
+                ["U", w, cnt, lt] => {
+                    mem.unigrams.insert(
+                        (*w).to_string(),
+                        DecayedStat {
+                            count: cnt.parse().unwrap_or(1.0),
+                            last_tick: lt.parse().unwrap_or(1),
+                        },
+                    );
+                }
+                ["B", p1, w, cnt, lt] => {
+                    mem.bigrams
+                        .entry((*p1).to_string())
+                        .or_default()
+                        .insert(
+                            (*w).to_string(),
+                            DecayedStat {
+                                count: cnt.parse().unwrap_or(1.0),
+                                last_tick: lt.parse().unwrap_or(1),
+                            },
+                        );
+                }
+                ["T", k, w, cnt, lt] => {
+                    mem.trigrams
+                        .entry((*k).to_string())
+                        .or_default()
+                        .insert(
+                            (*w).to_string(),
+                            DecayedStat {
+                                count: cnt.parse().unwrap_or(1.0),
+                                last_tick: lt.parse().unwrap_or(1),
+                            },
+                        );
+                }
+                ["A", app, w, cnt, lt] => {
+                    mem.app_prefs.insert(
+                        (AppContext::from_str_tag(app), (*w).to_string()),
+                        DecayedStat {
+                            count: cnt.parse().unwrap_or(1.0),
+                            last_tick: lt.parse().unwrap_or(1),
+                        },
+                    );
+                }
+                ["D", ctx, w, pen] => {
+                    mem.demotions.insert(
+                        ((*ctx).to_string(), (*w).to_string()),
+                        pen.parse().unwrap_or(1.0),
+                    );
+                }
+                ["BAN", w] => {
+                    mem.banned.insert((*w).to_string());
+                }
+                _ => {}
+            }
+        }
+        Ok(mem)
+    }
+}
