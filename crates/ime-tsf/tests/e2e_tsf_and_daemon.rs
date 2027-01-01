@@ -463,6 +463,20 @@ fn e2e_daemon_and_tsf_com() {
             drop(conv_en);
             drop(conv_zh);
 
+            // Simulate Windows 11 resetting CONVERSION=0 on app focus (Notepad/VS Code):
+            // MUST NOT disable Chinese IME!
+            let conv_comp = cm
+                .GetCompartment(&GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION)
+                .unwrap();
+            let cv0 = windows::core::VARIANT::from(0i32);
+            conv_comp.SetValue(tid, &cv0).expect("SetValue CONVERSION=0");
+            assert!(
+                key_sink.OnTestKeyDown(None, WPARAM(0x57), LPARAM(0)).unwrap().as_bool(),
+                "Windows setting CONVERSION=0 on app focus MUST NOT turn Chinese IME off!"
+            );
+            drop(cv0);
+            drop(conv_comp);
+
             // Simulate Windows 11 ctfmon.exe toggling GUID_COMPARTMENT_KEYBOARD_OPENCLOSE directly on Ctrl+Space!
             let open_comp = cm.GetCompartment(&GUID_COMPARTMENT_KEYBOARD_OPENCLOSE).unwrap();
             let v0 = windows::core::VARIANT::from(0i32);

@@ -15,8 +15,13 @@ use ime_ipc::{
     CLSID_TIP_STR, CLSID_TIP_U128, GUID_PROFILE_U128, IME_DISPLAY_NAME, INSTALL_LAYOUT_TIP_STR,
     LANGID_ZH_CN,
 };
-use windows::core::{s, w, GUID, PCWSTR};
-use windows::Win32::Foundation::BOOL;
+use windows::core::{s, w, GUID, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, BOOL, HANDLE};
+use windows::Win32::Security::{
+    AdjustTokenPrivileges, DuplicateTokenEx, LookupPrivilegeValueW, SecurityImpersonation,
+    TokenPrimary, LUID_AND_ATTRIBUTES, SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES,
+    TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_PRIVILEGES, TOKEN_QUERY,
+};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
 };
@@ -24,6 +29,11 @@ use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Registry::{
     RegCreateKeyExW, RegDeleteTreeW, RegSetValueExW, HKEY_LOCAL_MACHINE, KEY_WOW64_32KEY,
     KEY_WOW64_64KEY, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
+};
+use windows::Win32::System::Threading::{
+    CreateProcessWithTokenW, GetCurrentProcess, OpenProcess, OpenProcessToken,
+    WaitForSingleObject, CREATE_NO_WINDOW, LOGON_WITH_PROFILE, PROCESS_INFORMATION,
+    PROCESS_QUERY_LIMITED_INFORMATION, STARTUPINFOW,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::HKL;
 use windows::Win32::UI::TextServices::{
@@ -34,6 +44,7 @@ use windows::Win32::UI::TextServices::{
     ITfInputProcessorProfileMgr, ITfInputProcessorProfiles, ITfTextInputProcessor,
     ITfTextInputProcessorEx, TF_IPPMF_DONTCARECURRENTINPUTLANGUAGE, TF_IPPMF_FORSESSION,
 };
+use windows::Win32::UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId};
 
 const ILOT_UNINSTALL: u32 = 0x0000_0001;
 
@@ -71,6 +82,21 @@ fn main() {
             install(dll64.as_deref(), dll32.as_deref(), icon.as_deref())
         }
         "activate-user" => activate_user(),
+        "launch-desktop" => {
+            let mut rest = &args[2..];
+            let wait = if rest.first().map(String::as_str) == Some("--wait") {
+                rest = &rest[1..];
+                true
+            } else {
+                false
+            };
+            if let Some(exe) = rest.first() {
+                launch_as_desktop_user(exe, &rest[1..], wait)
+            } else {
+                eprintln!("Usage: ime-reg launch-desktop [--wait] <exe> [args...]");
+                std::process::exit(2);
+            }
+        }
         "deactivate-user" => {
             call_install_layout_or_tip(INSTALL_LAYOUT_TIP_STR, ILOT_UNINSTALL);
             Ok(())
@@ -208,6 +234,134 @@ fn activate_user() -> windows::core::Result<()> {
         };
     }
     println!("[ime-reg] Enabled & activated 夜录 (Yelu) in current user's Win + Space language bar.");
+    Ok(())
+}
+
+/// Best-effort enable a privilege (e.g. `SeDebugPrivilege`) on the current elevated process token
+/// so `OpenProcess` / `OpenProcessToken` can access a different logged-in user's `explorer.exe`.
+unsafe fn enable_privilege(name: PCWSTR) {
+    let mut cur_tok = HANDLE::default();
+    if unsafe {
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+            &mut cur_tok,
+        )
+    }
+    .is_err()
+    {
+        return;
+    }
+    let mut luid = windows::Win32::Foundation::LUID::default();
+    if unsafe { LookupPrivilegeValueW(PCWSTR::null(), name, &mut luid) }.is_ok() {
+        let tp = TOKEN_PRIVILEGES {
+            PrivilegeCount: 1,
+            Privileges: [LUID_AND_ATTRIBUTES {
+                Luid: luid,
+                Attributes: SE_PRIVILEGE_ENABLED,
+            }],
+        };
+        let _ = unsafe { AdjustTokenPrivileges(cur_tok, false, Some(&tp), 0, None, None) };
+    }
+    let _ = unsafe { CloseHandle(cur_tok) };
+}
+
+/// Launch an executable as the actual logged-in interactive desktop user (the owner of
+/// `explorer.exe`'s shell window) from an elevated installer — works even when a standard user
+/// authenticated UAC with a separate Administrator account!
+fn launch_as_desktop_user(exe: &str, extra_args: &[String], wait: bool) -> windows::core::Result<()> {
+    let mut cmdline = format!("\"{exe}\"");
+    for a in extra_args {
+        cmdline.push(' ');
+        if a.contains(' ') {
+            cmdline.push('"');
+            cmdline.push_str(a);
+            cmdline.push('"');
+        } else {
+            cmdline.push_str(a);
+        }
+    }
+
+    unsafe {
+        enable_privilege(w!("SeDebugPrivilege"));
+        enable_privilege(w!("SeImpersonatePrivilege"));
+        let shell_hwnd = GetShellWindow();
+        if !shell_hwnd.0.is_null() {
+            let mut shell_pid = 0u32;
+            GetWindowThreadProcessId(shell_hwnd, Some(&mut shell_pid));
+            if shell_pid != 0 {
+                if let Ok(proc_h) =
+                    OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, shell_pid)
+                {
+                    let mut shell_tok = HANDLE::default();
+                    let ok_open = OpenProcessToken(
+                        proc_h,
+                        TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY,
+                        &mut shell_tok,
+                    );
+                    let _ = CloseHandle(proc_h);
+                    if ok_open.is_ok() {
+                        let mut primary_tok = HANDLE::default();
+                        let ok_dup = DuplicateTokenEx(
+                            shell_tok,
+                            TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_QUERY,
+                            None,
+                            SecurityImpersonation,
+                            TokenPrimary,
+                            &mut primary_tok,
+                        );
+                        let _ = CloseHandle(shell_tok);
+                        if ok_dup.is_ok() {
+                            let mut cmd_wide: Vec<u16> =
+                                cmdline.encode_utf16().chain(std::iter::once(0)).collect();
+                            let si = STARTUPINFOW {
+                                cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+                                ..Default::default()
+                            };
+                            let mut pi = PROCESS_INFORMATION::default();
+                            let flags = if wait {
+                                CREATE_NO_WINDOW
+                            } else {
+                                Default::default()
+                            };
+                            let created = CreateProcessWithTokenW(
+                                primary_tok,
+                                LOGON_WITH_PROFILE,
+                                PCWSTR::null(),
+                                PWSTR(cmd_wide.as_mut_ptr()),
+                                flags,
+                                None,
+                                PCWSTR::null(),
+                                &si,
+                                &mut pi,
+                            );
+                            let _ = CloseHandle(primary_tok);
+                            if created.is_ok() {
+                                if wait {
+                                    let _ = WaitForSingleObject(pi.hProcess, 10_000);
+                                }
+                                let _ = CloseHandle(pi.hThread);
+                                let _ = CloseHandle(pi.hProcess);
+                                println!(
+                                    "[ime-reg] Launched `{cmdline}` in logged-in desktop user's session (shell pid={shell_pid})."
+                                );
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback (already running directly as the desktop user without separate admin elevation)
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(extra_args);
+    if wait {
+        let _ = cmd.status();
+    } else {
+        let _ = cmd.spawn();
+    }
     Ok(())
 }
 

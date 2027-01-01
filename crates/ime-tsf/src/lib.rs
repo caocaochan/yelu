@@ -137,7 +137,6 @@ struct TipInner {
     thread_mgr_sink_cookie: u32,
     thread_focus_sink_cookie: u32,
     openclose_sink_cookie: u32,
-    conv_sink_cookie: u32,
     updating_compartment: Rc<Cell<bool>>,
     lang_bar_item: Option<ITfLangBarItem>,
     lang_bar_sink: Rc<RefCell<Option<ITfLangBarItemSink>>>,
@@ -178,7 +177,6 @@ impl LingTypeTip {
                 thread_mgr_sink_cookie: TF_INVALID_COOKIE,
                 thread_focus_sink_cookie: TF_INVALID_COOKIE,
                 openclose_sink_cookie: TF_INVALID_COOKIE,
-                conv_sink_cookie: TF_INVALID_COOKIE,
                 updating_compartment: Rc::new(Cell::new(false)),
                 lang_bar_item: None,
                 lang_bar_sink: Rc::new(RefCell::new(None)),
@@ -209,6 +207,7 @@ impl LingTypeTip_Impl {
             let mut inner = self.inner.borrow_mut();
             inner.thread_mgr = Some(tm.clone());
             inner.client_id = tid;
+            inner.english_mode.set(false);
             inner.is_composing = false;
             inner.in_prediction_mode = false;
             inner.last_committed_cjk = false;
@@ -251,8 +250,9 @@ impl LingTypeTip_Impl {
         }
 
         // Mark keyboard compartment OPEN (1) AND conversion mode NATIVE (Chinese), AND advise
-        // standalone ITfCompartmentEventSink on both so Windows 11's native `Ctrl+Space` (which toggles
-        // GUID_COMPARTMENT_KEYBOARD_OPENCLOSE) seamlessly toggles Chinese <-> English passthrough!
+        // standalone ITfCompartmentEventSink ONLY on GUID_COMPARTMENT_KEYBOARD_OPENCLOSE (which
+        // Windows 11's `Ctrl+Space` toggles!). Never listen to CONVERSION changes because Windows
+        // resets CONVERSION=0 automatically on app focus in Notepad/VS Code!
         if let Ok(comp_mgr) = tm.cast::<ITfCompartmentMgr>() {
             let (en_rc, upd_rc, sink_rc, pipe_rc, sid) = {
                 let inner = self.inner.borrow();
@@ -272,11 +272,10 @@ impl LingTypeTip_Impl {
                 if let Ok(src) = comp.cast::<ITfSource>() {
                     let csink: ITfCompartmentEventSink = CompartmentSink::new(
                         comp.clone(),
-                        true,
-                        en_rc.clone(),
+                        en_rc,
                         upd_rc.clone(),
-                        sink_rc.clone(),
-                        pipe_rc.clone(),
+                        sink_rc,
+                        pipe_rc,
                         sid,
                     )
                     .into();
@@ -290,21 +289,6 @@ impl LingTypeTip_Impl {
             {
                 let var = windows::core::VARIANT::from(TF_CONVERSIONMODE_NATIVE as i32);
                 let _ = unsafe { conv.SetValue(tid, &var) };
-                if let Ok(src) = conv.cast::<ITfSource>() {
-                    let csink: ITfCompartmentEventSink = CompartmentSink::new(
-                        conv.clone(),
-                        false,
-                        en_rc,
-                        upd_rc.clone(),
-                        sink_rc,
-                        pipe_rc,
-                        sid,
-                    )
-                    .into();
-                    if let Ok(c) = unsafe { src.AdviseSink(&ITfCompartmentEventSink::IID, &csink) } {
-                        self.inner.borrow_mut().conv_sink_cookie = c;
-                    }
-                }
             }
             upd_rc.set(false);
         }
@@ -470,19 +454,17 @@ impl ITfTextInputProcessor_Impl for LingTypeTip_Impl {
 
     fn Deactivate(&self) -> windows::core::Result<()> {
         trace_log("Deactivate()");
-        let (tm, tid, cookie, fcookie, oc_cookie, cv_cookie, lb_item, pipe_rc, sid) = {
+        let (tm, tid, cookie, fcookie, oc_cookie, lb_item, pipe_rc, sid) = {
             let mut inner = self.inner.borrow_mut();
             let tm = inner.thread_mgr.take();
             let tid = inner.client_id;
             let cookie = inner.thread_mgr_sink_cookie;
             let fcookie = inner.thread_focus_sink_cookie;
             let oc_cookie = inner.openclose_sink_cookie;
-            let cv_cookie = inner.conv_sink_cookie;
             let lb_item = inner.lang_bar_item.take();
             inner.thread_mgr_sink_cookie = TF_INVALID_COOKIE;
             inner.thread_focus_sink_cookie = TF_INVALID_COOKIE;
             inner.openclose_sink_cookie = TF_INVALID_COOKIE;
-            inner.conv_sink_cookie = TF_INVALID_COOKIE;
             inner.is_composing = false;
             inner.in_prediction_mode = false;
             inner.last_committed_cjk = false;
@@ -493,7 +475,6 @@ impl ITfTextInputProcessor_Impl for LingTypeTip_Impl {
                 cookie,
                 fcookie,
                 oc_cookie,
-                cv_cookie,
                 lb_item,
                 inner.pipe.clone(),
                 inner.session_id,
@@ -507,15 +488,6 @@ impl ITfTextInputProcessor_Impl for LingTypeTip_Impl {
                     {
                         if let Ok(src) = comp.cast::<ITfSource>() {
                             let _ = unsafe { src.UnadviseSink(oc_cookie) };
-                        }
-                    }
-                }
-                if cv_cookie != TF_INVALID_COOKIE {
-                    if let Ok(conv) = unsafe {
-                        comp_mgr.GetCompartment(&GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION)
-                    } {
-                        if let Ok(src) = conv.cast::<ITfSource>() {
-                            let _ = unsafe { src.UnadviseSink(cv_cookie) };
                         }
                     }
                 }
@@ -818,13 +790,12 @@ impl ITfCompositionSink_Impl for LingTypeTip_Impl {
     }
 }
 
-/// Standalone single-interface COM sink for `ITfCompartmentEventSink` so Windows 11 `ctfmon.exe`
-/// compartment changes (like `Ctrl+Space` toggling `GUID_COMPARTMENT_KEYBOARD_OPENCLOSE`) stay
-/// 100% in sync on both x64 and 32-bit WoW64 without multi-interface thunk issues.
+/// Standalone single-interface COM sink for `GUID_COMPARTMENT_KEYBOARD_OPENCLOSE` so Windows 11
+/// `ctfmon.exe` `Ctrl+Space` toggles stay 100% in sync on both x64 and 32-bit WoW64 without
+/// multi-interface thunk issues.
 #[implement(ITfCompartmentEventSink)]
 struct CompartmentSink {
     comp: ITfCompartment,
-    is_openclose: bool,
     english_mode: Rc<Cell<bool>>,
     updating_compartment: Rc<Cell<bool>>,
     lang_bar_sink: Rc<RefCell<Option<ITfLangBarItemSink>>>,
@@ -835,7 +806,6 @@ struct CompartmentSink {
 impl CompartmentSink {
     fn new(
         comp: ITfCompartment,
-        is_openclose: bool,
         english_mode: Rc<Cell<bool>>,
         updating_compartment: Rc<Cell<bool>>,
         lang_bar_sink: Rc<RefCell<Option<ITfLangBarItemSink>>>,
@@ -845,7 +815,6 @@ impl CompartmentSink {
         LIVE_OBJECTS.fetch_add(1, Ordering::AcqRel);
         Self {
             comp,
-            is_openclose,
             english_mode,
             updating_compartment,
             lang_bar_sink,
@@ -868,11 +837,7 @@ impl ITfCompartmentEventSink_Impl for CompartmentSink_Impl {
         }
         if let Ok(val) = unsafe { self.comp.GetValue() } {
             if let Ok(v) = i32::try_from(&val) {
-                let now_en = if self.is_openclose {
-                    v == 0
-                } else {
-                    (v as u32 & TF_CONVERSIONMODE_NATIVE) == 0
-                };
+                let now_en = v == 0;
                 if now_en != self.english_mode.get() {
                     self.english_mode.set(now_en);
                     if now_en {
@@ -884,8 +849,7 @@ impl ITfCompartmentEventSink_Impl for CompartmentSink_Impl {
                         let _ = unsafe { sink.OnUpdate(TF_LBI_TEXT | TF_LBI_TOOLTIP) };
                     }
                     trace_log(&format!(
-                        "Compartment {} changed -> val={v} (english_mode={now_en})",
-                        if self.is_openclose { "OPENCLOSE" } else { "CONVERSION" }
+                        "Compartment OPENCLOSE changed -> val={v} (english_mode={now_en})"
                     ));
                 }
             }

@@ -9,7 +9,7 @@
 
 #define MyAppName "Yelu"
 #define MyAppDisplayName "夜录 (Yelu)"
-#define MyAppVersion "0.6.1"
+#define MyAppVersion "0.6.2"
 #define MyAppPublisher "Yelu"
 
 [Setup]
@@ -78,10 +78,10 @@ Filename: "icacls.exe"; Parameters: """{app}"" /grant ""*S-1-15-2-1:(OI)(CI)RX""
 ; Register 64-bit (+ 32-bit if present) TSF COM server in HKLM (empty icon lets Windows display native text/中 cleanly)
 Filename: "{app}\ime-reg.exe"; Parameters: "install --dll64 ""{app}\ime_tsf_x64.dll"""; Check: not HasX86Dll; Flags: runhidden waituntilterminated
 Filename: "{app}\ime-reg.exe"; Parameters: "install --dll64 ""{app}\ime_tsf_x64.dll"" --dll32 ""{app}\ime_tsf_x86.dll"""; Check: HasX86Dll; Flags: runhidden waituntilterminated
-; Activate 夜录 (Yelu) in the logged-in (non-elevated) user's Win + Space language bar!
-Filename: "{app}\ime-reg.exe"; Parameters: "activate-user"; Flags: runhidden waituntilterminated runasoriginaluser
-; Always launch silent background daemon automatically in the user's normal desktop session
-Filename: "{app}\ime-daemon.exe"; Flags: nowait runasoriginaluser
+; Activate 夜录 (Yelu) and start daemon inside the ACTUAL logged-in desktop user's session
+; (even when UAC elevated via a separate Admin account so the tray icon & %APPDATA%\Yelu belong to the desktop user!)
+Filename: "{app}\ime-reg.exe"; Parameters: "launch-desktop --wait ""{app}\ime-reg.exe"" activate-user"; Flags: runhidden waituntilterminated
+Filename: "{app}\ime-reg.exe"; Parameters: "launch-desktop ""{app}\ime-daemon.exe"""; Flags: runhidden waituntilterminated
 
 [UninstallRun]
 ; Cleanly unregister TSF profile (removes from Win + Space) and stop daemon before deleting files

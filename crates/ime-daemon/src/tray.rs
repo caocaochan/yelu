@@ -234,7 +234,7 @@ unsafe fn show_tray_menu(hwnd: HWND, state: &TrayState) {
     };
 
     unsafe {
-        let _ = AppendMenuW(root, MF_STRING | MF_GRAYED, 0, w!("夜录 (Yelu) v0.6.1"));
+        let _ = AppendMenuW(root, MF_STRING | MF_GRAYED, 0, w!("夜录 (Yelu) v0.6.2"));
         let _ = AppendMenuW(root, MF_SEPARATOR, 0, PCWSTR::null());
 
         // 1) Character Set submenu
