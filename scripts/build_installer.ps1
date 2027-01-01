@@ -56,14 +56,25 @@ if (-not $iscc) {
     throw "Inno Setup 6 (ISCC.exe) not found. Install via: winget install --id JRSoftware.InnoSetup"
 }
 
-# 4. Compile Full installer + Binary-only Patch installer
+# 4. Compile Full installer + Binary-only Patch installer (retry on transient Defender lock)
+function Invoke-Iscc([string[]]$isccArgs, [string]$outExe) {
+    for ($attempt = 1; $attempt -le 3; $attempt++) {
+        & $iscc @isccArgs
+        if ($LASTEXITCODE -eq 0) { return }
+        if ($attempt -lt 3) {
+            Write-Host "ISCC returned $LASTEXITCODE (likely transient AV scan lock); retrying ($attempt/3)..." -ForegroundColor Yellow
+            Remove-Item $outExe -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Seconds 2
+        }
+    }
+    exit $LASTEXITCODE
+}
+
 Write-Host "Compiling full installer Yelu-Setup-$ver.exe ..." -ForegroundColor Cyan
-& $iscc "/DMyAppVersion=$ver" installer\setup.iss
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+Invoke-Iscc @("/DMyAppVersion=$ver", "installer\setup.iss") "dist\Yelu-Setup-$ver.exe"
 
 Write-Host "Compiling binary-only patch installer Yelu-Patch-$ver.exe ..." -ForegroundColor Cyan
-& $iscc "/DMyAppVersion=$ver" "/DBuildPatch=1" installer\setup.iss
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+Invoke-Iscc @("/DMyAppVersion=$ver", "/DBuildPatch=1", "installer\setup.iss") "dist\Yelu-Patch-$ver.exe"
 
 # 5. Generate SHA256SUMS.txt and latest.json update manifest
 function Get-Sha256Lower([string]$path) {

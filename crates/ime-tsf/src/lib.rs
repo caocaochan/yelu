@@ -21,14 +21,21 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ime_ipc::{ClientRequest, DaemonResponse, CLSID_TIP_U128};
-use windows::core::{implement, IUnknown, Interface, GUID, HRESULT};
+use windows::core::{implement, w, IUnknown, Interface, GUID, HRESULT};
 use windows::Win32::Foundation::{
-    BOOL, CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_FAIL, HMODULE, LPARAM, POINT, RECT,
-    S_FALSE, S_OK, WPARAM,
+    BOOL, CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, COLORREF, E_FAIL, HMODULE, LPARAM,
+    POINT, RECT, S_FALSE, S_OK, WPARAM,
 };
-use windows::Win32::Graphics::Gdi::ClientToScreen;
+use windows::Win32::Graphics::Gdi::{
+    ClientToScreen, CreateBitmap, CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC,
+    DeleteObject, DrawTextW, SelectObject, SetBkMode, SetTextColor, ANTIALIASED_QUALITY,
+    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH,
+    DIB_RGB_COLORS, DT_CENTER, DT_NOCLIP, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_SEMIBOLD,
+    OUT_TT_PRECIS, TRANSPARENT,
+};
 use windows::Win32::System::Com::{IClassFactory, IClassFactory_Impl};
 use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
+use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, GetKeyboardState, ToUnicode};
@@ -44,10 +51,14 @@ use windows::Win32::UI::TextServices::{
     ITfThreadFocusSink_Impl, ITfThreadMgr, ITfThreadMgrEventSink, ITfThreadMgrEventSink_Impl,
     INSERT_TEXT_AT_SELECTION_FLAGS, TF_ANCHOR_END, TF_CONVERSIONMODE_ALPHANUMERIC,
     TF_CONVERSIONMODE_NATIVE, TF_ES_ASYNCDONTCARE, TF_ES_READWRITE, TF_IAS_QUERYONLY,
-    TF_INVALID_COOKIE, TF_LANGBARITEMINFO, TF_LBI_STYLE_BTN_BUTTON, TF_LBI_STYLE_SHOWNINTRAY,
-    TF_LBI_TEXT, TF_LBI_TOOLTIP, TF_MOD_CONTROL, TF_PRESERVEDKEY, TF_SELECTION, TfLBIClick,
+    TF_INVALID_COOKIE, TF_LANGBARITEMINFO, TF_LBI_CLK_RIGHT, TF_LBI_ICON, TF_LBI_STYLE_BTN_BUTTON,
+    TF_LBI_STYLE_SHOWNINTRAY, TF_LBI_TEXT, TF_LBI_TOOLTIP, TF_MOD_CONTROL, TF_PRESERVEDKEY,
+    TF_SELECTION, TfLBIClick,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GetGUIThreadInfo, GUITHREADINFO};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateIconIndirect, GetCursorPos, GetGUIThreadInfo, GetSystemMetrics, GUITHREADINFO, HICON,
+    ICONINFO, SM_CXSMICON,
+};
 
 use crate::pipe_client::PipeClient;
 
@@ -237,12 +248,37 @@ impl LingTypeTip_Impl {
         }
 
         // Register native Windows 11 Language Bar Input Mode button ("中" / "英") via GUID_LBI_INPUTMODE
+        let (openclose_comp_opt, conv_comp_opt) = if let Ok(comp_mgr) = tm.cast::<ITfCompartmentMgr>() {
+            (
+                unsafe { comp_mgr.GetCompartment(&GUID_COMPARTMENT_KEYBOARD_OPENCLOSE) }.ok(),
+                unsafe { comp_mgr.GetCompartment(&GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION) }.ok(),
+            )
+        } else {
+            (None, None)
+        };
+
         if let Ok(lb_mgr) = tm.cast::<ITfLangBarItemMgr>() {
-            let (en_rc, sink_rc) = {
+            let (en_rc, upd_rc, sink_rc, pipe_rc, sid) = {
                 let inner = self.inner.borrow();
-                (inner.english_mode.clone(), inner.lang_bar_sink.clone())
+                (
+                    inner.english_mode.clone(),
+                    inner.updating_compartment.clone(),
+                    inner.lang_bar_sink.clone(),
+                    inner.pipe.clone(),
+                    inner.session_id,
+                )
             };
-            let btn: ITfLangBarItemButton = LingTypeLangBarButton::new(en_rc, sink_rc).into();
+            let btn: ITfLangBarItemButton = LingTypeLangBarButton::new(
+                en_rc,
+                upd_rc,
+                sink_rc,
+                openclose_comp_opt.clone(),
+                conv_comp_opt.clone(),
+                tid,
+                pipe_rc,
+                sid,
+            )
+            .into();
             let item: ITfLangBarItem = btn.into();
             if unsafe { lb_mgr.AddItem(&item) }.is_ok() {
                 self.inner.borrow_mut().lang_bar_item = Some(item);
@@ -253,7 +289,7 @@ impl LingTypeTip_Impl {
         // standalone ITfCompartmentEventSink ONLY on GUID_COMPARTMENT_KEYBOARD_OPENCLOSE (which
         // Windows 11's `Ctrl+Space` toggles!). Never listen to CONVERSION changes because Windows
         // resets CONVERSION=0 automatically on app focus in Notepad/VS Code!
-        if let Ok(comp_mgr) = tm.cast::<ITfCompartmentMgr>() {
+        if openclose_comp_opt.is_some() || conv_comp_opt.is_some() {
             let (en_rc, upd_rc, sink_rc, pipe_rc, sid) = {
                 let inner = self.inner.borrow();
                 (
@@ -265,8 +301,7 @@ impl LingTypeTip_Impl {
                 )
             };
             upd_rc.set(true);
-            if let Ok(comp) = unsafe { comp_mgr.GetCompartment(&GUID_COMPARTMENT_KEYBOARD_OPENCLOSE) }
-            {
+            if let Some(comp) = openclose_comp_opt {
                 let var = windows::core::VARIANT::from(1i32);
                 let _ = unsafe { comp.SetValue(tid, &var) };
                 if let Ok(src) = comp.cast::<ITfSource>() {
@@ -284,9 +319,7 @@ impl LingTypeTip_Impl {
                     }
                 }
             }
-            if let Ok(conv) =
-                unsafe { comp_mgr.GetCompartment(&GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION) }
-            {
+            if let Some(conv) = conv_comp_opt {
                 let var = windows::core::VARIANT::from(TF_CONVERSIONMODE_NATIVE as i32);
                 let _ = unsafe { conv.SetValue(tid, &var) };
             }
@@ -403,9 +436,9 @@ impl LingTypeTip_Impl {
             }
         }
 
-        // Refresh Windows 11 taskbar button text (`中` <-> `英`) immediately!
+        // Refresh Windows 11 taskbar input indicator icon & tooltip (`中` <-> `英`) immediately!
         if let Some(ref sink) = *sink_rc.borrow() {
-            let _ = unsafe { sink.OnUpdate(TF_LBI_TEXT | TF_LBI_TOOLTIP) };
+            let _ = unsafe { sink.OnUpdate(TF_LBI_ICON | TF_LBI_TEXT | TF_LBI_TOOLTIP) };
         }
         trace_log(&format!(
             "Mode switched: english_mode={now_english} ({})",
@@ -846,7 +879,7 @@ impl ITfCompartmentEventSink_Impl for CompartmentSink_Impl {
                         });
                     }
                     if let Some(ref sink) = *self.lang_bar_sink.borrow() {
-                        let _ = unsafe { sink.OnUpdate(TF_LBI_TEXT | TF_LBI_TOOLTIP) };
+                        let _ = unsafe { sink.OnUpdate(TF_LBI_ICON | TF_LBI_TEXT | TF_LBI_TOOLTIP) };
                     }
                     trace_log(&format!(
                         "Compartment OPENCLOSE changed -> val={v} (english_mode={now_en})"
@@ -1193,21 +1226,191 @@ fn trace_log(msg: &str) {
     }
 }
 
+/// Returns `true` when Windows 11's taskbar uses the Light theme (`SystemUsesLightTheme == 1`).
+fn is_system_taskbar_light() -> bool {
+    let mut val = 0u32;
+    let mut cb = std::mem::size_of::<u32>() as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+            w!("SystemUsesLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut val as *mut u32 as *mut c_void),
+            Some(&mut cb),
+        )
+    };
+    status.is_ok() && val != 0
+}
+
+/// Render a crisp, HiDPI, 32-bit premultiplied-alpha transparent `HICON` displaying `中` or `英`
+/// for the Windows 11 Taskbar Input Indicator (`GUID_LBI_INPUTMODE`) right beside `简体`.
+///
+/// Per `ITfLangBarItemButton::GetIcon` contract, the caller owns and destroys the returned `HICON`.
+fn render_mode_hicon(english_mode: bool) -> windows::core::Result<HICON> {
+    let sz = unsafe { GetSystemMetrics(SM_CXSMICON) }.clamp(32, 64);
+    let light_taskbar = is_system_taskbar_light();
+
+    unsafe {
+        let hdc = CreateCompatibleDC(None);
+        if hdc.is_invalid() {
+            return Err(E_FAIL.into());
+        }
+
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: sz,
+                biHeight: -sz, // top-down DIB
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mut bits: *mut c_void = std::ptr::null_mut();
+        let hbm_color = match CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
+            Ok(b) if !b.is_invalid() && !bits.is_null() => b,
+            _ => {
+                let _ = DeleteDC(hdc);
+                return Err(E_FAIL.into());
+            }
+        };
+
+        let pixel_count = (sz as usize) * (sz as usize);
+        let pixels = std::slice::from_raw_parts_mut(bits as *mut u32, pixel_count);
+        pixels.fill(0);
+
+        let old_bmp = SelectObject(hdc, hbm_color);
+
+        // Render white grayscale-AA text onto black background so pixel luminance IS our exact alpha mask!
+        let font_height = -((sz * 82) / 100);
+        let hfont = CreateFontW(
+            font_height,
+            0,
+            0,
+            0,
+            FW_SEMIBOLD.0 as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET.0 as u32,
+            OUT_TT_PRECIS.0 as u32,
+            CLIP_DEFAULT_PRECIS.0 as u32,
+            ANTIALIASED_QUALITY.0 as u32,
+            (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
+            w!("Microsoft YaHei UI"),
+        );
+        let old_font = if !hfont.is_invalid() {
+            Some(SelectObject(hdc, hfont))
+        } else {
+            None
+        };
+
+        let _ = SetBkMode(hdc, TRANSPARENT);
+        let _ = SetTextColor(hdc, COLORREF(0x00FF_FFFF));
+        let mut glyph: Vec<u16> = if english_mode { "英" } else { "中" }
+            .encode_utf16()
+            .collect();
+        let mut rc = RECT {
+            left: 0,
+            top: 0,
+            right: sz,
+            bottom: sz,
+        };
+        let _ = DrawTextW(
+            hdc,
+            &mut glyph,
+            &mut rc,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOCLIP,
+        );
+
+        // Convert grayscale luminance -> crisp premultiplied 32-bit BGRA matching taskbar theme.
+        let ink: u32 = if light_taskbar { 0x1A } else { 0xFF };
+        for px in pixels.iter_mut() {
+            let b = *px & 0xFF;
+            let g = (*px >> 8) & 0xFF;
+            let r = (*px >> 16) & 0xFF;
+            let lum = r.max(g).max(b);
+            if lum == 0 {
+                *px = 0;
+            } else {
+                // Slight gamma boost matches Windows 11's DirectWrite `简体` stroke crispness.
+                let a = (((lum as f32 / 255.0).powf(0.80) * 255.0).round() as u32).min(255);
+                let c = (ink * a + 127) / 255;
+                *px = (a << 24) | (c << 16) | (c << 8) | c;
+            }
+        }
+
+        if let Some(prev_f) = old_font {
+            let _ = SelectObject(hdc, prev_f);
+        }
+        if !hfont.is_invalid() {
+            let _ = DeleteObject(hfont);
+        }
+        let _ = SelectObject(hdc, old_bmp);
+
+        // 1bpp all-zero mask bitmap (Windows uses the 32-bit alpha channel in `hbm_color`).
+        let hbm_mask = CreateBitmap(sz, sz, 1, 1, None);
+        let ii = ICONINFO {
+            fIcon: BOOL(1),
+            xHotspot: 0,
+            yHotspot: 0,
+            hbmMask: hbm_mask,
+            hbmColor: hbm_color,
+        };
+        let hicon = CreateIconIndirect(&ii);
+
+        if !hbm_mask.is_invalid() {
+            let _ = DeleteObject(hbm_mask);
+        }
+        let _ = DeleteObject(hbm_color);
+        let _ = DeleteDC(hdc);
+
+        hicon
+    }
+}
+
 /// Windows 11 Language Bar Input Mode Button (`GUID_LBI_INPUTMODE`) so the taskbar
-/// displays live Chinese (`中`) or English passthrough (`英`) status just like Microsoft Pinyin.
+/// displays live Chinese (`中`) or English passthrough (`英`) icon right next to `简体`.
 #[implement(ITfLangBarItemButton, ITfSource)]
 struct LingTypeLangBarButton {
     english_mode: Rc<Cell<bool>>,
+    updating_compartment: Rc<Cell<bool>>,
     sink: Rc<RefCell<Option<ITfLangBarItemSink>>>,
+    openclose_comp: Option<ITfCompartment>,
+    conv_comp: Option<ITfCompartment>,
+    client_id: u32,
+    pipe: Rc<RefCell<PipeClient>>,
+    session_id: u64,
 }
 
 impl LingTypeLangBarButton {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         english_mode: Rc<Cell<bool>>,
+        updating_compartment: Rc<Cell<bool>>,
         sink: Rc<RefCell<Option<ITfLangBarItemSink>>>,
+        openclose_comp: Option<ITfCompartment>,
+        conv_comp: Option<ITfCompartment>,
+        client_id: u32,
+        pipe: Rc<RefCell<PipeClient>>,
+        session_id: u64,
     ) -> Self {
         LIVE_OBJECTS.fetch_add(1, Ordering::AcqRel);
-        Self { english_mode, sink }
+        Self {
+            english_mode,
+            updating_compartment,
+            sink,
+            openclose_comp,
+            conv_comp,
+            client_id,
+            pipe,
+            session_id,
+        }
     }
 }
 
@@ -1248,9 +1451,9 @@ impl ITfLangBarItem_Impl for LingTypeLangBarButton_Impl {
 
     fn GetTooltipString(&self) -> windows::core::Result<windows::core::BSTR> {
         let tip = if self.english_mode.get() {
-            "夜录 (Yelu) · 英文模式 (Ctrl+Space 切换)"
+            "夜录 (Yelu) · 英文模式 (左键/Ctrl+Space 切换 · 右键打开菜单)"
         } else {
-            "夜录 (Yelu) · 中文模式 (Ctrl+Space 切换)"
+            "夜录 (Yelu) · 中文模式 (左键/Ctrl+Space 切换 · 右键打开菜单)"
         };
         Ok(windows::core::BSTR::from(tip))
     }
@@ -1259,14 +1462,57 @@ impl ITfLangBarItem_Impl for LingTypeLangBarButton_Impl {
 impl ITfLangBarItemButton_Impl for LingTypeLangBarButton_Impl {
     fn OnClick(
         &self,
-        _click: TfLBIClick,
-        _pt: &POINT,
-        _prcarea: *const RECT,
+        click: TfLBIClick,
+        pt: &POINT,
+        prcarea: *const RECT,
     ) -> windows::core::Result<()> {
-        self.english_mode.set(!self.english_mode.get());
-        if let Some(ref sink) = *self.sink.borrow() {
-            let _ = unsafe { sink.OnUpdate(TF_LBI_TEXT | TF_LBI_TOOLTIP) };
+        if click == TF_LBI_CLK_RIGHT {
+            let (mut x, mut y) = (pt.x, pt.y);
+            if x == 0 && y == 0 {
+                let mut cur = POINT::default();
+                if unsafe { GetCursorPos(&mut cur) }.is_ok() {
+                    x = cur.x;
+                    y = cur.y;
+                } else if !prcarea.is_null() {
+                    let r = unsafe { *prcarea };
+                    x = r.left;
+                    y = r.top;
+                }
+            }
+            let _ = self.pipe.borrow_mut().send(&ClientRequest::ShowMenu { x, y });
+            trace_log(&format!("Taskbar button right-clicked at ({x}, {y}) -> ShowMenu"));
+            return Ok(());
         }
+
+        let now_english = !self.english_mode.get();
+        self.english_mode.set(now_english);
+        if now_english {
+            let _ = self.pipe.borrow_mut().send(&ClientRequest::ResetSession {
+                session_id: self.session_id,
+            });
+        }
+        self.updating_compartment.set(true);
+        if let Some(ref open_comp) = self.openclose_comp {
+            let var = windows::core::VARIANT::from(i32::from(!now_english));
+            let _ = unsafe { open_comp.SetValue(self.client_id, &var) };
+        }
+        if let Some(ref conv) = self.conv_comp {
+            let mode = if now_english {
+                TF_CONVERSIONMODE_ALPHANUMERIC as i32
+            } else {
+                TF_CONVERSIONMODE_NATIVE as i32
+            };
+            let var = windows::core::VARIANT::from(mode);
+            let _ = unsafe { conv.SetValue(self.client_id, &var) };
+        }
+        self.updating_compartment.set(false);
+        if let Some(ref sink) = *self.sink.borrow() {
+            let _ = unsafe { sink.OnUpdate(TF_LBI_ICON | TF_LBI_TEXT | TF_LBI_TOOLTIP) };
+        }
+        trace_log(&format!(
+            "Taskbar button clicked -> english_mode={now_english} ({})",
+            if now_english { "英" } else { "中" }
+        ));
         Ok(())
     }
 
@@ -1278,8 +1524,8 @@ impl ITfLangBarItemButton_Impl for LingTypeLangBarButton_Impl {
         Ok(())
     }
 
-    fn GetIcon(&self) -> windows::core::Result<windows::Win32::UI::WindowsAndMessaging::HICON> {
-        Ok(windows::Win32::UI::WindowsAndMessaging::HICON::default())
+    fn GetIcon(&self) -> windows::core::Result<HICON> {
+        render_mode_hicon(self.english_mode.get())
     }
 
     fn GetText(&self) -> windows::core::Result<windows::core::BSTR> {
@@ -1369,5 +1615,18 @@ mod tests {
         assert!(should_eat_key(0x50, Some('P'), 3, false, false, false, false, false));
         assert!(should_eat_key(0x2E, None, 1, false, false, true, false, false));
         assert!(!should_eat_key(0x2E, None, 1, false, false, false, false, false));
+    }
+
+    #[test]
+    fn renders_valid_chinese_and_english_taskbar_hicons() {
+        use windows::Win32::UI::WindowsAndMessaging::DestroyIcon;
+        let zh = render_mode_hicon(false).expect("render 中 HICON");
+        let en = render_mode_hicon(true).expect("render 英 HICON");
+        assert!(!zh.is_invalid());
+        assert!(!en.is_invalid());
+        unsafe {
+            let _ = DestroyIcon(zh);
+            let _ = DestroyIcon(en);
+        }
     }
 }

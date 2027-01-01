@@ -908,23 +908,37 @@ fn add_chinese_word_edges(
                     );
                 }
             } else if has_abbrev && !has_tail {
-                // Abbreviated initial lookup (`sh'm` or `sm` -> `什么`).
-                // Penalize 1-char initial abbrevs slightly so real 2-char words (`ls` -> `老师`)
-                // beat random 1+1 char combos (`了` + `是`).
+                // Abbreviated initial lookup (`sh'm` or `sm` -> `什么`, `hsbd` -> `胡说八道`).
+                // Penalize 1-char initial abbrevs slightly and reward cohesive 3-4 char lexicon
+                // words/chengyu so exact dictionary idioms beat random 2+2 / 2+1+1 splices.
                 let single_abbrev_pen = if syls.len() == 1 { -0.95 } else { 0.0 };
+                let abbrev_cohesion_bonus = if start == 0 && end == n {
+                    match syls.len() {
+                        3 => 2.0,
+                        4 => 6.4,
+                        _ => 0.0,
+                    }
+                } else {
+                    0.0
+                };
+                let abbrev_take = if start == 0 && end == n { 10 } else { 6 };
                 let abbrev_key = syls.join("'");
                 for entry in zh_lex
                     .lookup_abbrev(&abbrev_key)
                     .iter()
                     .filter(|e| allow_edge(&e.text))
-                    .take(4)
+                    .take(abbrev_take)
                 {
                     push_lattice_edge(
                         &mut edges[start],
                         end,
                         entry.text.clone(),
                         TokenLang::Chinese,
-                        entry.log_prob + cost + single_abbrev_pen + multi_syl_bonus(syls.len()),
+                        entry.log_prob
+                            + cost
+                            + single_abbrev_pen
+                            + abbrev_cohesion_bonus
+                            + multi_syl_bonus(syls.len()),
                         false,
                         true,
                     );
@@ -935,14 +949,18 @@ fn add_chinese_word_edges(
                         .lookup_first_char_abbrev(&compact)
                         .iter()
                         .filter(|e| allow_edge(&e.text))
-                        .take(4)
+                        .take(abbrev_take)
                     {
                         push_lattice_edge(
                             &mut edges[start],
                             end,
                             entry.text.clone(),
                             TokenLang::Chinese,
-                            entry.log_prob + cost + single_abbrev_pen + multi_syl_bonus(syls.len()),
+                            entry.log_prob
+                                + cost
+                                + single_abbrev_pen
+                                + abbrev_cohesion_bonus
+                                + multi_syl_bonus(syls.len()),
                             false,
                             true,
                         );
@@ -970,10 +988,30 @@ fn add_chinese_word_edges(
                 }
             }
         }
-        // Keep per-position outgoing Chinese edges tightly pruned so 100K+ dicts stay fast.
-        if edges[start].len() > 20 {
-            edges[start].sort_by(|a, b| b.base_score.total_cmp(&a.base_score));
-            edges[start].truncate(20);
+        // Prune outgoing Chinese edges PER destination `end` so short 1-2 char edges
+        // (which pay fewer per-syllable costs) NEVER evict 3-4 char words & chengyu
+        // (e.g. `hsbd` -> `胡说八道` at `0..4`) before beam search runs!
+        if edges[start].len() > 16 {
+            edges[start].sort_by(|a, b| {
+                a.end
+                    .cmp(&b.end)
+                    .then_with(|| b.base_score.total_cmp(&a.base_score))
+            });
+            let mut cur_end = usize::MAX;
+            let mut count_for_end = 0usize;
+            edges[start].retain(|e| {
+                if e.end != cur_end {
+                    cur_end = e.end;
+                    count_for_end = 0;
+                }
+                let cap = if start == 0 && e.end == n { 12 } else { 8 };
+                if count_for_end < cap {
+                    count_for_end += 1;
+                    true
+                } else {
+                    false
+                }
+            });
         }
     }
 }
@@ -1014,14 +1052,11 @@ fn add_english_edges(
                 // and 2-char lowercase consonant-only fragments inside longer jianpin strings (e.g. `ls` inside `wsndls`),
                 // unless the whole buffer looks English or it's an uppercase/standalone acronym (`PR`, `AI`, `UI`, `ls`).
                 let collides_with_pinyin = !strong_en && is_clean_pinyin_sequence(slice_low);
-                let is_embedded_consonant_abbrev = len == 2
+                let is_embedded_short_en = len == 2
                     && n > 2
                     && !strong_en
-                    && !slice_raw.bytes().any(|b| b.is_ascii_uppercase())
-                    && !slice_low
-                        .bytes()
-                        .any(|b| matches!(b, b'a' | b'e' | b'i' | b'o' | b'u' | b'y'));
-                let collision_penalty = if is_embedded_consonant_abbrev {
+                    && !slice_raw.bytes().any(|b| b.is_ascii_uppercase());
+                let collision_penalty = if is_embedded_short_en {
                     -4.5
                 } else if collides_with_pinyin && len <= 4 {
                     -2.4

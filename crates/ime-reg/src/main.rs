@@ -25,6 +25,7 @@ use windows::Win32::Security::{
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
 };
+use windows::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Registry::{
     RegCreateKeyExW, RegDeleteTreeW, RegSetValueExW, HKEY_LOCAL_MACHINE, KEY_WOW64_32KEY,
@@ -32,8 +33,8 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::System::Threading::{
     CreateProcessWithTokenW, GetCurrentProcess, OpenProcess, OpenProcessToken,
-    WaitForSingleObject, CREATE_NO_WINDOW, LOGON_WITH_PROFILE, PROCESS_INFORMATION,
-    PROCESS_QUERY_LIMITED_INFORMATION, STARTUPINFOW,
+    WaitForSingleObject, CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, LOGON_WITH_PROFILE,
+    PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, STARTUPINFOW,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::HKL;
 use windows::Win32::UI::TextServices::{
@@ -314,27 +315,47 @@ fn launch_as_desktop_user(exe: &str, extra_args: &[String], wait: bool) -> windo
                         if ok_dup.is_ok() {
                             let mut cmd_wide: Vec<u16> =
                                 cmdline.encode_utf16().chain(std::iter::once(0)).collect();
+                            let cwd_wide: Option<Vec<u16>> = std::path::Path::new(exe)
+                                .parent()
+                                .and_then(|p| p.to_str())
+                                .filter(|s| !s.is_empty())
+                                .map(to_wide);
+                            let cwd_ptr = cwd_wide
+                                .as_ref()
+                                .map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr()));
                             let si = STARTUPINFOW {
                                 cb: std::mem::size_of::<STARTUPINFOW>() as u32,
                                 ..Default::default()
                             };
                             let mut pi = PROCESS_INFORMATION::default();
-                            let flags = if wait {
+                            // Build the desktop user's REAL environment block (not the elevated Admin's!)
+                            // so %APPDATA%, %LOCALAPPDATA%, and %USERPROFILE% point to the desktop user.
+                            let mut env_block: *mut std::ffi::c_void = std::ptr::null_mut();
+                            let has_env =
+                                CreateEnvironmentBlock(&mut env_block, primary_tok, false).is_ok()
+                                    && !env_block.is_null();
+                            let mut flags = if wait {
                                 CREATE_NO_WINDOW
                             } else {
                                 Default::default()
                             };
+                            if has_env {
+                                flags |= CREATE_UNICODE_ENVIRONMENT;
+                            }
                             let created = CreateProcessWithTokenW(
                                 primary_tok,
                                 LOGON_WITH_PROFILE,
                                 PCWSTR::null(),
                                 PWSTR(cmd_wide.as_mut_ptr()),
                                 flags,
-                                None,
-                                PCWSTR::null(),
+                                if has_env { Some(env_block as *const _) } else { None },
+                                cwd_ptr,
                                 &si,
                                 &mut pi,
                             );
+                            if has_env {
+                                let _ = DestroyEnvironmentBlock(env_block);
+                            }
                             let _ = CloseHandle(primary_tok);
                             if created.is_ok() {
                                 if wait {

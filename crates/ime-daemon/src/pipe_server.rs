@@ -267,6 +267,7 @@ pub fn spawn_pipe_server(
     shared: Arc<Mutex<SharedDaemonState>>,
     popup_model: Arc<Mutex<PopupModel>>,
     notify_ui: Arc<dyn Fn() + Send + Sync>,
+    show_menu: Arc<dyn Fn(i32, i32) + Send + Sync>,
 ) {
     thread::spawn(move || {
         let pipe_wide: Vec<u16> = DEFAULT_PIPE_NAME
@@ -300,11 +301,12 @@ pub fn spawn_pipe_server(
             let shared_c = shared.clone();
             let popup_c = popup_model.clone();
             let notify_c = notify_ui.clone();
+            let menu_c = show_menu.clone();
             let raw_handle = handle.0 as usize;
 
             thread::spawn(move || {
                 let h = HANDLE(raw_handle as *mut _);
-                handle_client_connection(h, shared_c, popup_c, notify_c);
+                handle_client_connection(h, shared_c, popup_c, notify_c, menu_c);
                 unsafe {
                     let _ = DisconnectNamedPipe(h);
                     let _ = CloseHandle(h);
@@ -364,6 +366,7 @@ fn handle_client_connection(
     shared: Arc<Mutex<SharedDaemonState>>,
     popup_model: Arc<Mutex<PopupModel>>,
     notify_ui: Arc<dyn Fn() + Send + Sync>,
+    show_menu: Arc<dyn Fn(i32, i32) + Send + Sync>,
 ) {
     let mut reader = PipeStream { handle };
     loop {
@@ -372,7 +375,7 @@ fn handle_client_connection(
             Err(_) => break,
         };
 
-        let resp = process_request(req, &shared, &popup_model, &notify_ui);
+        let resp = process_request(req, &shared, &popup_model, &notify_ui, &show_menu);
         if let Ok(frame) = resp.encode() {
             if write_all_pipe(handle, &frame).is_err() {
                 break;
@@ -386,9 +389,14 @@ fn process_request(
     shared: &Arc<Mutex<SharedDaemonState>>,
     popup_model: &Arc<Mutex<PopupModel>>,
     notify_ui: &Arc<dyn Fn() + Send + Sync>,
+    show_menu: &Arc<dyn Fn(i32, i32) + Send + Sync>,
 ) -> DaemonResponse {
     match req {
         ClientRequest::Ping => DaemonResponse::Pong,
+        ClientRequest::ShowMenu { x, y } => {
+            show_menu(x, y);
+            DaemonResponse::Pong
+        }
         ClientRequest::FocusChanged {
             session_id: _,
             process_name,

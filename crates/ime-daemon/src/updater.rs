@@ -30,7 +30,7 @@ use windows::Win32::Security::Cryptography::{
     BCryptHashData, BCryptOpenAlgorithmProvider, BCRYPT_ALG_HANDLE, BCRYPT_HASH_HANDLE,
     BCRYPT_OPEN_ALGORITHM_PROVIDER_FLAGS, BCRYPT_SHA256_ALGORITHM,
 };
-use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::Shell::{FOLDERID_LocalAppData, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SW_SHOWNORMAL, WM_APP};
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -256,7 +256,7 @@ impl UpdateManager {
                         };
                         if should_notify {
                             (self.on_persist_notified)(&manifest.version);
-                            post_tray_event(hwnd, 1);
+                            post_tray_event(hwnd, if manual { 2 } else { 1 });
                         }
                     } else {
                         let mut g = self.inner.lock().unwrap();
@@ -368,8 +368,8 @@ fn current_install_dir() -> PathBuf {
 }
 
 fn updates_cache_dir() -> PathBuf {
-    std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
+    crate::known_folder_path(&FOLDERID_LocalAppData)
+        .or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from))
         .unwrap_or_else(std::env::temp_dir)
         .join("Yelu")
         .join("updates")

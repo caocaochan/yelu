@@ -354,13 +354,14 @@ pub fn build_syllable_dag(input: &str) -> Vec<Vec<SyllableEdge>> {
             }
         }
         let one = &input[i..i + 1];
-        if is_initial(one) {
+        if is_initial(one) || matches!(one, "a" | "e" | "o") {
             let end = if i + 1 < n && bytes[i + 1] == b'\'' {
                 i + 2
             } else {
                 i + 1
             };
-            // Slightly steeper penalty if an exact multi-char syllable already started here.
+            // Slightly steeper penalty if an exact multi-char syllable already started here
+            // (or for zero-initial vowel letters `a`/`e`/`o` which also exist as full syllables).
             let cost = if found_exact { -2.8 } else { -2.0 };
             adj[i].push(SyllableEdge {
                 start: i,
@@ -462,6 +463,16 @@ pub fn looks_strongly_english_or_code(raw: &str) -> bool {
     // it is not an impossible-pinyin cluster (English words that happen to collide with
     // pinyin are still scored cleanly in the joint bilingual lattice).
     if is_clean_pinyin_sequence(&lower) {
+        return false;
+    }
+
+    // Pure lowercase consonant-only strings (`mmqm` -> 莫名其妙, `ssqs` -> 实事求是, `ttxs` -> 天天向上)
+    // contain no vowels and are Chinese jianpin abbreviations, NOT English words/code!
+    let has_vowel = lower.bytes().any(|b| matches!(b, b'a' | b'e' | b'i' | b'o' | b'u'));
+    if !has_vowel
+        && lower.len() >= 2
+        && lower.bytes().all(|b| b.is_ascii_lowercase() && b != b'v')
+    {
         return false;
     }
 

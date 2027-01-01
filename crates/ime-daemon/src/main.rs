@@ -20,13 +20,14 @@ use std::time::Instant;
 use ime_core::memory::PersonalMemory;
 use ime_core::{EngineConfig, ImeEngine};
 use ime_ipc::{CandidateView, APP_NAME};
-use windows::core::w;
+use windows::core::{w, GUID};
 use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
-use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
+use windows::Win32::UI::Shell::{FOLDERID_RoamingAppData, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetMessageW, TranslateMessage, MSG,
 };
@@ -174,7 +175,7 @@ fn main() {
         }),
     );
 
-    let _tray = TrayIcon::create(
+    let tray = TrayIcon::create(
         shared.clone(),
         popup_model.clone(),
         notify_ui.clone(),
@@ -182,11 +183,26 @@ fn main() {
     )
     .ok();
 
+    let menu_hwnd_raw = tray.as_ref().map_or(0usize, |t| t.hwnd().0 as usize);
+    let show_menu: Arc<dyn Fn(i32, i32) + Send + Sync> = Arc::new(move |x, y| {
+        if menu_hwnd_raw != 0 {
+            unsafe {
+                let hwnd = windows::Win32::Foundation::HWND(menu_hwnd_raw as *mut _);
+                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                    hwnd,
+                    tray::WM_SHOW_IME_MENU,
+                    windows::Win32::Foundation::WPARAM(x as isize as usize),
+                    windows::Win32::Foundation::LPARAM(y as isize),
+                );
+            }
+        }
+    });
+
     if !preview_mode {
         updater.start_background_loop();
     }
 
-    spawn_pipe_server(shared.clone(), popup_model.clone(), notify_ui);
+    spawn_pipe_server(shared.clone(), popup_model.clone(), notify_ui, show_menu);
 
     if preview_mode {
         // Show a live sample of the Windows 11 Acrylic + Direct2D candidate popup right away!
@@ -254,9 +270,20 @@ fn find_asset_path(rel: &str) -> Option<PathBuf> {
     None
 }
 
+/// Resolve a Windows Known Folder directly from the current process token (immune to
+/// inherited `%APPDATA%` / `%LOCALAPPDATA%` env vars from an elevated UAC admin account!).
+pub fn known_folder_path(folder_id: &GUID) -> Option<PathBuf> {
+    unsafe {
+        let raw = SHGetKnownFolderPath(folder_id, KF_FLAG_DEFAULT, None).ok()?;
+        let s = raw.to_string().ok();
+        CoTaskMemFree(Some(raw.0 as *const _));
+        s.filter(|p| !p.is_empty()).map(PathBuf::from)
+    }
+}
+
 fn app_data_dir() -> PathBuf {
-    env::var_os("APPDATA")
-        .map(PathBuf::from)
+    known_folder_path(&FOLDERID_RoamingAppData)
+        .or_else(|| env::var_os("APPDATA").map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from("."))
         .join(APP_NAME)
 }
@@ -278,5 +305,24 @@ fn migrate_legacy_data_dir(new_dir: &Path) {
         if src.exists() && !dst.exists() {
             let _ = std::fs::copy(&src, &dst);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::UI::Shell::FOLDERID_LocalAppData;
+
+    #[test]
+    fn known_folders_resolve_current_user_profile() {
+        let roaming = known_folder_path(&FOLDERID_RoamingAppData)
+            .expect("SHGetKnownFolderPath(RoamingAppData) must succeed");
+        let local = known_folder_path(&FOLDERID_LocalAppData)
+            .expect("SHGetKnownFolderPath(LocalAppData) must succeed");
+        assert!(roaming.is_absolute(), "got {}", roaming.display());
+        assert!(local.is_absolute(), "got {}", local.display());
+        // Must resolve via process token (never an arbitrary/admin path)
+        assert!(!roaming.to_string_lossy().contains("ADMIN_Admin"));
+        assert!(!local.to_string_lossy().contains("ADMIN_Admin"));
     }
 }

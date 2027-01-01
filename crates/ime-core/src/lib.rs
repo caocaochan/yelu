@@ -1417,4 +1417,81 @@ mod tests {
             committed.candidates.iter().map(|c| &c.text).collect::<Vec<_>>()
         );
     }
+
+    #[test]
+    fn four_char_chengyu_jianpin_never_evicted_by_short_edges() {
+        let mut engine = ImeEngine::with_builtin_seed(EngineConfig::default());
+        // Flood start=0 with >25 high-frequency 1-char & 2-char words starting with `h` / `hs`
+        // so flat truncation would evict 4-char chengyu `hsbd` -> `胡说八道`.
+        for (i, ch) in ['很', '和', '会', '好', '还', '后', '话', '回', '活', '化', '号', '行'].iter().enumerate() {
+            engine.zh_lexicon.insert("hen", ch.to_string(), -2.0 - (i as f32) * 0.1);
+        }
+        for (i, w) in [
+            "还是", "好像", "合适", "黑色", "红色", "喝水", "忽视", "回收", "欢送", "海事",
+            "函数", "好事",
+        ]
+        .iter()
+        .enumerate()
+        {
+            engine.zh_lexicon.insert("hai'shi", *w, -2.5 - (i as f32) * 0.1);
+        }
+        engine.zh_lexicon.insert("shen'bian", "身边", -3.0);
+        engine.zh_lexicon.insert("de", "的", -1.2);
+        engine.zh_lexicon.insert("hu'shuo'ba'dao", "胡说八道", -6.2);
+
+        let cands = engine.decode_stateless("hsbd", &[]);
+        assert_eq!(
+            cands[0].text, "胡说八道",
+            "expected `hsbd` -> `胡说八道` at #1, got {:?}",
+            cands.iter().take(5).map(|c| &c.text).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn full_dict_chengyu_jianpin_ranks_first() {
+        let dict_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/ime_full.imedict");
+        let model_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/models/ime_8m_int8.imelm");
+        if !dict_path.exists() {
+            return;
+        }
+        let mut engine = ImeEngine::with_builtin_seed(EngineConfig::default());
+        engine.load_binary_dict(&dict_path).expect("load ime_full.imedict");
+        if model_path.exists() {
+            engine.load_neural_model(&model_path).expect("load ime_8m_int8.imelm");
+        }
+        let mut failures = Vec::new();
+        for (jianpin, expected) in [
+            ("hsbd", "胡说八道"),
+            ("yjld", "一举两得"),
+            ("mmqm", "莫名其妙"),
+            ("bksy", "不可思议"),
+            ("ssqs", "实事求是"),
+            ("zyws", "自以为是"),
+            ("byqf", "不厌其烦"),
+            ("btef", "半途而废"),
+            ("hstz", "画蛇添足"),
+            ("wsndls", "我是你的老师"),
+        ] {
+            let abbrev = engine.zh_lexicon.lookup_first_char_abbrev(jianpin);
+            let cands = engine.decode_stateless(jianpin, &[]);
+            if cands.first().map(|c| c.text.as_str()) != Some(expected) {
+                failures.push(format!(
+                    "{jianpin} (want {expected}): abbrev={:?} top5={:?}",
+                    abbrev.iter().take(6).map(|e| (&e.text, e.log_prob)).collect::<Vec<_>>(),
+                    cands.iter().take(5).map(|c| (&c.text, c.score)).collect::<Vec<_>>()
+                ));
+            }
+        }
+        let wbzd = engine.decode_stateless("wbzdwznl", &[]);
+        if !matches!(
+            wbzd.first().map(|c| c.text.as_str()),
+            Some("我不知道我在哪里" | "我不知道我在那里")
+        ) {
+            failures.push(format!(
+                "wbzdwznl: top5={:?}",
+                wbzd.iter().take(5).map(|c| (&c.text, c.score)).collect::<Vec<_>>()
+            ));
+        }
+        assert!(failures.is_empty(), "chengyu jianpin misses:\n{}", failures.join("\n"));
+    }
 }

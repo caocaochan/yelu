@@ -35,6 +35,7 @@ pub enum MessageKind {
     UiState = 6,
     CommitText = 7,
     ResetSession = 8,
+    ShowMenu = 9,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,6 +61,10 @@ pub enum ClientRequest {
     },
     ResetSession {
         session_id: u64,
+    },
+    ShowMenu {
+        x: i32,
+        y: i32,
     },
 }
 
@@ -149,6 +154,11 @@ impl ClientRequest {
                 payload.push(MessageKind::ResetSession as u8);
                 payload.extend_from_slice(&session_id.to_le_bytes());
             }
+            ClientRequest::ShowMenu { x, y } => {
+                payload.push(MessageKind::ShowMenu as u8);
+                payload.extend_from_slice(&x.to_le_bytes());
+                payload.extend_from_slice(&y.to_le_bytes());
+            }
         }
 
         let mut frame = Vec::with_capacity(6 + payload.len());
@@ -227,6 +237,14 @@ impl ClientRequest {
                 cur.read_exact(&mut sid)?;
                 Ok(ClientRequest::ResetSession {
                     session_id: u64::from_le_bytes(sid),
+                })
+            }
+            9 => {
+                let mut pt = [0u8; 8];
+                cur.read_exact(&mut pt)?;
+                Ok(ClientRequest::ShowMenu {
+                    x: i32::from_le_bytes(pt[0..4].try_into().unwrap()),
+                    y: i32::from_le_bytes(pt[4..8].try_into().unwrap()),
                 })
             }
             other => Err(io::Error::new(
@@ -368,6 +386,11 @@ mod tests {
         let bytes = req.encode().unwrap();
         let decoded = ClientRequest::decode(&mut io::Cursor::new(bytes)).unwrap();
         assert_eq!(req, decoded);
+
+        let menu = ClientRequest::ShowMenu { x: 1840, y: 1050 };
+        let mbytes = menu.encode().unwrap();
+        let mdec = ClientRequest::decode(&mut io::Cursor::new(mbytes)).unwrap();
+        assert_eq!(menu, mdec);
     }
 
     #[test]

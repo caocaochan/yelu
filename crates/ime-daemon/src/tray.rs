@@ -1,8 +1,8 @@
-//! Native Windows System Tray icon & right-click settings menu for `ime-daemon.exe`.
+//! Native Windows right-click settings & updater menu host for `ime-daemon.exe`.
 //!
-//! Zero WebView2 / zero extra processes: every LingType preference (character set,
-//! Auto-联想 sensitivity, appearance, fuzzy Pinyin, smart spacing/punctuation, and
-//! personal dictionary actions) is available instantly from the system tray menu.
+//! Zero extra system tray icon: the Windows 11 taskbar IME indicator (`中` / `英`)
+//! invokes this menu via `ClientRequest::ShowMenu` on right-click, keeping the taskbar
+//! 100% clean and native just like Microsoft Pinyin.
 
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -13,20 +13,13 @@ use ime_core::script::ScriptMode;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE,
-    NIM_MODIFY, NOTIFYICONDATAW,
-};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, ChangeWindowMessageFilterEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-    DestroyIcon, DestroyMenu, GetCursorPos, GetSystemMetrics, GetWindowLongPtrW, LoadIconW,
-    LoadImageW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW,
-    RegisterWindowMessageW, SetForegroundWindow, SetWindowLongPtrW, TrackPopupMenu, CREATESTRUCTW,
-    GWLP_USERDATA, HICON, HMENU, IDI_APPLICATION, IDYES, IMAGE_ICON, LR_DEFAULTCOLOR,
-    MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO, MENU_ITEM_FLAGS, MF_CHECKED, MF_GRAYED, MF_POPUP,
-    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSGFLT_ALLOW, SM_CXSMICON, SM_CYSMICON,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP, WM_COMMAND, WM_CONTEXTMENU,
-    WM_CREATE, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSEXW,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, GetCursorPos,
+    GetWindowLongPtrW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW,
+    SetForegroundWindow, SetWindowLongPtrW, TrackPopupMenu, CREATESTRUCTW, GWLP_USERDATA, HMENU,
+    IDYES, MB_DEFBUTTON2, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_YESNO, MENU_ITEM_FLAGS,
+    MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP, WM_COMMAND, WM_CREATE, WM_NULL, WNDCLASSEXW,
 };
 
 use crate::pipe_server::{serialize_settings_json, SharedDaemonState};
@@ -35,7 +28,8 @@ use crate::updater::{
     UpdateKind, UpdateManager, UpdateState, CURRENT_VERSION, WM_TRAY_UPDATE_EVENT,
 };
 
-const WM_TRAY_ICON: u32 = WM_APP + 10;
+/// Posted when the user right-clicks the native Windows 11 `中`/`英` IME taskbar button.
+pub const WM_SHOW_IME_MENU: u32 = WM_APP + 12;
 
 // Menu command IDs
 const CMD_SCRIPT_SIMPLIFIED: usize = 2001;
@@ -79,14 +73,12 @@ struct TrayState {
     popup_model: Arc<Mutex<PopupModel>>,
     notify_ui: Arc<dyn Fn() + Send + Sync>,
     updater: UpdateManager,
-    wm_taskbar_created: u32,
-    nid: std::cell::RefCell<Option<NOTIFYICONDATAW>>,
 }
 
+/// Hidden Win32 owner window for the native right-click menu triggered by the
+/// Windows 11 taskbar `中`/`英` IME button (no separate tray icon!).
 pub struct TrayIcon {
     hwnd: HWND,
-    nid: NOTIFYICONDATAW,
-    owns_icon: bool,
     state_ptr: *mut TrayState,
 }
 
@@ -98,7 +90,7 @@ impl TrayIcon {
         updater: UpdateManager,
     ) -> windows::core::Result<Self> {
         let hinstance = unsafe { GetModuleHandleW(None)? };
-        let class_name = w!("YeluTrayWindowClass");
+        let class_name = w!("YeluMenuHostClass");
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(tray_wnd_proc),
@@ -110,21 +102,18 @@ impl TrayIcon {
             RegisterClassExW(&wc);
         }
 
-        let wm_taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
         let state_ptr = Box::into_raw(Box::new(TrayState {
             shared,
             popup_model,
             notify_ui,
             updater: updater.clone(),
-            wm_taskbar_created,
-            nid: std::cell::RefCell::new(None),
         }));
 
         let hwnd = unsafe {
             CreateWindowExW(
                 Default::default(),
                 class_name,
-                w!("Yelu Tray"),
+                w!("Yelu Menu Host"),
                 Default::default(),
                 0,
                 0,
@@ -137,66 +126,18 @@ impl TrayIcon {
             )?
         };
 
-        // Allow tray callback messages from Medium-integrity explorer.exe even if ime-daemon.exe
-        // happens to run at High integrity (prevents Windows UIPI from silently dropping clicks!).
-        unsafe {
-            let _ = ChangeWindowMessageFilterEx(hwnd, WM_TRAY_ICON, MSGFLT_ALLOW, None);
-            if wm_taskbar_created != 0 {
-                let _ = ChangeWindowMessageFilterEx(hwnd, wm_taskbar_created, MSGFLT_ALLOW, None);
-            }
-        }
-
-        // Load our embedded multi-size Crescent Keycap icon (resource ID 1) at crisp HiDPI tray size!
-        let (hicon, owns_icon) = unsafe {
-            let cx = GetSystemMetrics(SM_CXSMICON).max(16);
-            let cy = GetSystemMetrics(SM_CYSMICON).max(16);
-            match LoadImageW(
-                hinstance,
-                PCWSTR(1 as *const u16),
-                IMAGE_ICON,
-                cx,
-                cy,
-                LR_DEFAULTCOLOR,
-            ) {
-                Ok(h) if !h.is_invalid() => (HICON(h.0), true),
-                _ => (LoadIconW(None, IDI_APPLICATION)?, false),
-            }
-        };
-
-        let mut nid = NOTIFYICONDATAW {
-            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-            hWnd: hwnd,
-            uID: 1,
-            uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
-            uCallbackMessage: WM_TRAY_ICON,
-            hIcon: hicon,
-            ..Default::default()
-        };
-        let tip = "夜录 (Yelu) · Right-click for options";
-        for (dst, ch) in nid.szTip.iter_mut().zip(tip.encode_utf16()) {
-            *dst = ch;
-        }
-        unsafe {
-            *(*state_ptr).nid.borrow_mut() = Some(nid);
-            let _ = Shell_NotifyIconW(NIM_ADD, &nid);
-        }
         updater.set_tray_hwnd(hwnd);
-        Ok(Self {
-            hwnd,
-            nid,
-            owns_icon,
-            state_ptr,
-        })
+        Ok(Self { hwnd, state_ptr })
+    }
+
+    pub fn hwnd(&self) -> HWND {
+        self.hwnd
     }
 }
 
 impl Drop for TrayIcon {
     fn drop(&mut self) {
         unsafe {
-            let _ = Shell_NotifyIconW(NIM_DELETE, &self.nid);
-            if self.owns_icon && !self.nid.hIcon.is_invalid() {
-                let _ = DestroyIcon(self.nid.hIcon);
-            }
             if !self.state_ptr.is_null() {
                 let _ = SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
                 let _ = Box::from_raw(self.state_ptr);
@@ -222,25 +163,6 @@ fn format_mb(bytes: u64) -> String {
     }
 }
 
-unsafe fn show_tray_balloon(state: &TrayState, title: &str, body: &str) {
-    let Some(mut nid) = *state.nid.borrow() else {
-        return;
-    };
-    nid.uFlags = NIF_INFO;
-    nid.dwInfoFlags = NIIF_INFO;
-    nid.szInfoTitle.fill(0);
-    for (dst, ch) in nid.szInfoTitle.iter_mut().take(63).zip(title.encode_utf16()) {
-        *dst = ch;
-    }
-    nid.szInfo.fill(0);
-    for (dst, ch) in nid.szInfo.iter_mut().take(255).zip(body.encode_utf16()) {
-        *dst = ch;
-    }
-    unsafe {
-        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
-    }
-}
-
 unsafe fn append_checked(menu: HMENU, checked: bool, id: usize, label: PCWSTR) {
     let flag: MENU_ITEM_FLAGS = MF_STRING | if checked { MF_CHECKED } else { MF_UNCHECKED };
     unsafe {
@@ -248,7 +170,7 @@ unsafe fn append_checked(menu: HMENU, checked: bool, id: usize, label: PCWSTR) {
     }
 }
 
-unsafe fn show_tray_menu(hwnd: HWND, state: &TrayState) {
+unsafe fn show_tray_menu(hwnd: HWND, state: &TrayState, anchor: Option<(i32, i32)>) {
     let (
         script_mode,
         pred_enabled,
@@ -480,7 +402,12 @@ unsafe fn show_tray_menu(hwnd: HWND, state: &TrayState) {
         let _ = AppendMenuW(root, MF_STRING, CMD_EXIT, w!("Exit 夜录 (Yelu)"));
 
         let mut pt = POINT::default();
-        let _ = GetCursorPos(&mut pt);
+        if let Some((ax, ay)) = anchor.filter(|&(x, y)| x != 0 || y != 0) {
+            pt.x = ax;
+            pt.y = ay;
+        } else {
+            let _ = GetCursorPos(&mut pt);
+        }
         let _ = SetForegroundWindow(hwnd);
         let _ = TrackPopupMenu(
             root,
@@ -702,16 +629,12 @@ unsafe extern "system" fn tray_wnd_proc(
             unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize) };
             LRESULT(0)
         }
-        WM_TRAY_ICON => {
-            let mouse_msg = (lparam.0 & 0xFFFF) as u32;
-            if mouse_msg == WM_RBUTTONUP
-                || mouse_msg == WM_LBUTTONUP
-                || mouse_msg == WM_CONTEXTMENU
-            {
-                let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const TrayState;
-                if !ptr.is_null() {
-                    unsafe { show_tray_menu(hwnd, &*ptr) };
-                }
+        WM_SHOW_IME_MENU => {
+            let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const TrayState;
+            if !ptr.is_null() {
+                let x = wparam.0 as isize as i32;
+                let y = lparam.0 as i32;
+                unsafe { show_tray_menu(hwnd, &*ptr, Some((x, y))) };
             }
             LRESULT(0)
         }
@@ -719,36 +642,68 @@ unsafe extern "system" fn tray_wnd_proc(
             let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const TrayState;
             if !ptr.is_null() {
                 let state = unsafe { &*ptr };
-                match (wparam.0, state.updater.state()) {
-                    (1, UpdateState::Available(avail)) => {
-                        let kind = if avail.kind == UpdateKind::Patch {
-                            "patch"
-                        } else {
-                            "full"
-                        };
-                        let sz = format_mb(avail.expected_size);
-                        let body = if sz.is_empty() {
-                            format!(
-                                "Version {} ({kind}) is ready. Right-click the tray icon to install.",
-                                avail.manifest.version
-                            )
-                        } else {
-                            format!(
-                                "Version {} ({sz} {kind}) is ready. Right-click the tray icon to install.",
-                                avail.manifest.version
-                            )
-                        };
-                        unsafe { show_tray_balloon(state, "夜录 (Yelu) Update Available", &body) };
+                // Background checks (`wparam == 1`) stay completely silent; updates appear cleanly
+                // at the top of the `中`/`英` right-click menu. Manual checks (`wparam == 2`) show
+                // an immediate status dialog.
+                if wparam.0 == 2 {
+                    match state.updater.state() {
+                        UpdateState::Available(avail) => {
+                            let kind = if avail.kind == UpdateKind::Patch {
+                                "patch"
+                            } else {
+                                "full"
+                            };
+                            let sz = format_mb(avail.expected_size);
+                            let body = if sz.is_empty() {
+                                format!(
+                                    "夜录 (Yelu) v{} ({kind}) is available.\n\nDownload and install now?",
+                                    avail.manifest.version
+                                )
+                            } else {
+                                format!(
+                                    "夜录 (Yelu) v{} ({sz} {kind}) is available.\n\nDownload and install now?",
+                                    avail.manifest.version
+                                )
+                            };
+                            let bw = to_wide_z(&body);
+                            let answer = unsafe {
+                                MessageBoxW(
+                                    hwnd,
+                                    PCWSTR(bw.as_ptr()),
+                                    w!("夜录 (Yelu) Update"),
+                                    MB_YESNO | MB_ICONINFORMATION,
+                                )
+                            };
+                            if answer == IDYES {
+                                state.updater.download_and_install_async();
+                            }
+                        }
+                        UpdateState::UpToDate => {
+                            let body = to_wide_z(&format!(
+                                "夜录 (Yelu) v{CURRENT_VERSION} is up to date."
+                            ));
+                            unsafe {
+                                MessageBoxW(
+                                    hwnd,
+                                    PCWSTR(body.as_ptr()),
+                                    w!("夜录 (Yelu)"),
+                                    MB_OK | MB_ICONINFORMATION,
+                                );
+                            }
+                        }
+                        UpdateState::Error(err) => {
+                            let body = to_wide_z(&format!("Update error: {err}"));
+                            unsafe {
+                                MessageBoxW(
+                                    hwnd,
+                                    PCWSTR(body.as_ptr()),
+                                    w!("夜录 (Yelu) Update"),
+                                    MB_OK | MB_ICONWARNING,
+                                );
+                            }
+                        }
+                        _ => {}
                     }
-                    (2, UpdateState::UpToDate) => {
-                        let body = format!("夜录 (Yelu) v{CURRENT_VERSION} is up to date.");
-                        unsafe { show_tray_balloon(state, "夜录 (Yelu)", &body) };
-                    }
-                    (2, UpdateState::Error(err)) => {
-                        let body = format!("Update error: {err}");
-                        unsafe { show_tray_balloon(state, "夜录 (Yelu) Update", &body) };
-                    }
-                    _ => {}
                 }
             }
             LRESULT(0)
@@ -761,20 +716,6 @@ unsafe extern "system" fn tray_wnd_proc(
             }
             LRESULT(0)
         }
-        _ => {
-            let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const TrayState;
-            if !ptr.is_null() {
-                let state = unsafe { &*ptr };
-                if state.wm_taskbar_created != 0 && msg == state.wm_taskbar_created {
-                    if let Some(nid) = *state.nid.borrow() {
-                        unsafe {
-                            let _ = Shell_NotifyIconW(NIM_ADD, &nid);
-                        }
-                    }
-                    return LRESULT(0);
-                }
-            }
-            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
 }
