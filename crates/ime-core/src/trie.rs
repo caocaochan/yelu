@@ -15,16 +15,27 @@ pub struct WordEntry {
     pub log_prob: f32,
 }
 
+/// Abbreviated-index entry carrying its full apostrophe-joined pinyin so mixed
+/// jianpin + full-syllable queries (e.g. `x'l'bao` -> `小笼包`, `z'g'ren` -> `中国人`)
+/// can be verified in O(1) bucket scan time.
+#[derive(Debug, Clone)]
+pub struct AbbrevEntry {
+    pub text: String,
+    pub log_prob: f32,
+    pub pinyin: Box<str>,
+}
+
 /// Indexed Chinese Pinyin lexicon supporting exact syllable chains,
-/// tail-prefix queries (mid-syllable typing), and abbreviated initials (`w'm` -> `我们`).
+/// tail-prefix queries (mid-syllable typing), abbreviated initials (`w'm` -> `我们`),
+/// and mixed initial + full-syllable queries (`x'l'bao` -> `小笼包`).
 #[derive(Debug, Default, Clone)]
 pub struct PinyinLexicon {
     /// Key: apostrophe-joined exact pinyin (`"wo'men"`).
     exact: HashMap<String, Vec<WordEntry>>,
     /// Key: apostrophe-joined initial key (`"w'm"` or `"sh'm"`).
-    abbrev: HashMap<String, Vec<WordEntry>>,
+    abbrev: HashMap<String, Vec<AbbrevEntry>>,
     /// Key: single-letter initials (`"wm"`, `"sm"`).
-    first_char_abbrev: HashMap<String, Vec<WordEntry>>,
+    first_char_abbrev: HashMap<String, Vec<AbbrevEntry>>,
     /// Single-syllable prefix index: maps `"min"` -> `["ming", ...]`.
     syllable_prefixes: HashMap<String, Vec<String>>,
 }
@@ -50,7 +61,7 @@ impl PinyinLexicon {
         // homophones like `yi'shi` (35) and `shi'shi` (31) are never truncated.
         let bucket_cap = if syls.len() == 1 { 2048 } else { 128 };
         push_sorted(
-            self.exact.entry(key).or_default(),
+            self.exact.entry(key.clone()).or_default(),
             WordEntry {
                 text: word.clone(),
                 log_prob,
@@ -74,20 +85,22 @@ impl PinyinLexicon {
         }
 
         // Index initial abbreviations (for multi-syllable words and high-freq single chars).
-        // Keep per-key bucket capped tightly so abbreviated lookup stays O(1) at 200K+ words.
+        // Bucket cap of 24 keeps lookup O(1) while giving high recall for mixed jianpin+full queries (`x'l'bao`).
         if syls.len() >= 2 && syls.len() <= 4 {
+            let py_box: Box<str> = key.into_boxed_str();
             let init_key: String = syls
                 .iter()
                 .map(|s| syllable_initial(s))
                 .collect::<Vec<_>>()
                 .join("'");
-            push_sorted(
+            push_sorted_abbrev(
                 self.abbrev.entry(init_key).or_default(),
-                WordEntry {
+                AbbrevEntry {
                     text: word.clone(),
                     log_prob,
+                    pinyin: py_box.clone(),
                 },
-                12,
+                24,
             );
 
             let first_key: String = syls
@@ -95,26 +108,36 @@ impl PinyinLexicon {
                 .filter_map(|s| syllable_first_char(s))
                 .collect();
             if first_key.len() == syls.len() {
-                push_sorted(
+                push_sorted_abbrev(
                     self.first_char_abbrev.entry(first_key).or_default(),
-                    WordEntry { text: word, log_prob },
-                    12,
+                    AbbrevEntry {
+                        text: word,
+                        log_prob,
+                        pinyin: py_box,
+                    },
+                    24,
                 );
             }
         } else if syls.len() == 1 && log_prob > -6.5 {
+            let py_box: Box<str> = key.into_boxed_str();
             let init = syllable_initial(syls[0]).to_string();
-            push_sorted(
+            push_sorted_abbrev(
                 self.abbrev.entry(init).or_default(),
-                WordEntry {
+                AbbrevEntry {
                     text: word.clone(),
                     log_prob,
+                    pinyin: py_box.clone(),
                 },
                 10,
             );
             if let Some(ch) = syllable_first_char(syls[0]) {
-                push_sorted(
+                push_sorted_abbrev(
                     self.first_char_abbrev.entry(ch.to_string()).or_default(),
-                    WordEntry { text: word, log_prob },
+                    AbbrevEntry {
+                        text: word,
+                        log_prob,
+                        pinyin: py_box,
+                    },
                     10,
                 );
             }
@@ -125,15 +148,74 @@ impl PinyinLexicon {
         self.exact.get(key).map(|v| v.as_slice()).unwrap_or(&[])
     }
 
-    pub fn lookup_abbrev(&self, key: &str) -> &[WordEntry] {
+    pub fn lookup_abbrev(&self, key: &str) -> &[AbbrevEntry] {
         self.abbrev.get(key).map(|v| v.as_slice()).unwrap_or(&[])
     }
 
-    pub fn lookup_first_char_abbrev(&self, compact_key: &str) -> &[WordEntry] {
+    pub fn lookup_first_char_abbrev(&self, compact_key: &str) -> &[AbbrevEntry] {
         self.first_char_abbrev
             .get(compact_key)
             .map(|v| v.as_slice())
             .unwrap_or(&[])
+    }
+
+    /// Look up multi-syllable words matching a mix of abbreviated initials and full syllables
+    /// (e.g. `["x", "l", "bao"]` with `[false, false, true]` -> `"小笼包"` (`xiao'long'bao`)).
+    pub fn lookup_mixed_abbrev(
+        &self,
+        syls: &[String],
+        is_exact: &[bool],
+        limit: usize,
+    ) -> Vec<WordEntry> {
+        if syls.len() < 2 || syls.len() > 4 || syls.len() != is_exact.len() || limit == 0 {
+            return Vec::new();
+        }
+        let init_key: String = syls
+            .iter()
+            .map(|s| syllable_initial(s))
+            .collect::<Vec<_>>()
+            .join("'");
+        let first_key: String = syls
+            .iter()
+            .filter_map(|s| syllable_first_char(s))
+            .collect();
+
+        let mut out: Vec<WordEntry> = Vec::new();
+        let iter = self
+            .lookup_abbrev(&init_key)
+            .iter()
+            .chain(self.lookup_first_char_abbrev(&first_key).iter());
+        for entry in iter {
+            let mut count = 0usize;
+            let mut matched = true;
+            for (k, esyl) in entry.pinyin.split('\'').enumerate() {
+                if k >= syls.len() {
+                    matched = false;
+                    break;
+                }
+                if is_exact[k] {
+                    if esyl != syls[k] {
+                        matched = false;
+                        break;
+                    }
+                } else if !esyl.starts_with(syls[k].as_str()) {
+                    matched = false;
+                    break;
+                }
+                count += 1;
+            }
+            if matched && count == syls.len() {
+                push_sorted(
+                    &mut out,
+                    WordEntry {
+                        text: entry.text.clone(),
+                        log_prob: entry.log_prob,
+                    },
+                    limit,
+                );
+            }
+        }
+        out
     }
 
     /// Look up candidates when the final syllable is still a prefix (e.g., `"wo'mi"` -> `"wo'ming"`).
@@ -268,6 +350,27 @@ impl EnglishTrie {
 
 pub(crate) fn push_sorted(vec: &mut Vec<WordEntry>, item: WordEntry, max_len: usize) {
     if let Some(existing) = vec.iter_mut().find(|e| e.text == item.text) {
+        if item.log_prob > existing.log_prob {
+            existing.log_prob = item.log_prob;
+            vec.sort_by(|a, b| b.log_prob.total_cmp(&a.log_prob));
+        }
+        return;
+    }
+    if vec.len() >= max_len && vec.last().is_some_and(|last| item.log_prob <= last.log_prob) {
+        return;
+    }
+    vec.push(item);
+    vec.sort_by(|a, b| b.log_prob.total_cmp(&a.log_prob));
+    if vec.len() > max_len {
+        vec.truncate(max_len);
+    }
+}
+
+fn push_sorted_abbrev(vec: &mut Vec<AbbrevEntry>, item: AbbrevEntry, max_len: usize) {
+    if let Some(existing) = vec
+        .iter_mut()
+        .find(|e| e.text == item.text && e.pinyin == item.pinyin)
+    {
         if item.log_prob > existing.log_prob {
             existing.log_prob = item.log_prob;
             vec.sort_by(|a, b| b.log_prob.total_cmp(&a.log_prob));

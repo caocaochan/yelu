@@ -587,24 +587,26 @@ pub fn decode_bilingual_lattice<M: LanguageModel>(
                     // 3) Fallback for 1-syllable first char if beam didn't emit a clean single char
                     if !added && Some(pos) == first_syl_end {
                         let seg1 = lower[..pos].trim_end_matches('\'');
-                        let first_entry = if is_valid_syllable(seg1) {
+                        let first_entry: Option<(&str, f32)> = if is_valid_syllable(seg1) {
                             zh_lex
                                 .lookup_exact(seg1)
                                 .iter()
                                 .find(|e| matches_script_mode(&e.text, cfg.script_mode) && allow_partial(&e.text))
+                                .map(|e| (e.text.as_str(), e.log_prob))
                         } else {
                             zh_lex
                                 .lookup_abbrev(seg1)
                                 .iter()
                                 .chain(zh_lex.lookup_first_char_abbrev(seg1).iter())
                                 .find(|e| matches_script_mode(&e.text, cfg.script_mode) && allow_partial(&e.text))
+                                .map(|e| (e.text.as_str(), e.log_prob))
                         };
-                        if let Some(e) = first_entry {
-                            if seen.insert(e.text.clone()) {
+                        if let Some((etext, elp)) = first_entry {
+                            if seen.insert(etext.to_string()) {
                                 primary_partials.push(DecodedCandidate {
-                                    text: e.text.clone(),
-                                    tokens: vec![e.text.clone()],
-                                    score: e.log_prob,
+                                    text: etext.to_string(),
+                                    tokens: vec![etext.to_string()],
+                                    score: elp,
                                     lang: TokenLang::Chinese,
                                     consumed_bytes: pos,
                                     is_prediction: false,
@@ -645,28 +647,34 @@ pub fn decode_bilingual_lattice<M: LanguageModel>(
                     // Also check direct 2-syllable exact/abbrev lexicon entries (`wb` -> `微博`, `完毕`, `文本`).
                     let seg2_raw = lower[..pos2].trim_end_matches('\'');
                     let seg2_pre = format_preedit(seg2_raw);
-                    let lex2: Vec<&crate::trie::WordEntry> = if clean_py {
-                        zh_lex.lookup_exact(&seg2_pre).iter().take(12).collect()
+                    let lex2: Vec<(String, f32)> = if clean_py {
+                        zh_lex
+                            .lookup_exact(&seg2_pre)
+                            .iter()
+                            .take(12)
+                            .map(|e| (e.text.clone(), e.log_prob))
+                            .collect()
                     } else {
                         zh_lex
                             .lookup_abbrev(&seg2_pre)
                             .iter()
                             .chain(zh_lex.lookup_first_char_abbrev(seg2_raw).iter())
                             .take(12)
+                            .map(|e| (e.text.clone(), e.log_prob))
                             .collect()
                     };
-                    for e in lex2 {
+                    for (etext, elp) in lex2 {
                         if alt_first_words.len() >= 12 {
                             break;
                         }
-                        if matches_script_mode(&e.text, cfg.script_mode)
-                            && allow_partial(&e.text)
-                            && seen.insert(e.text.clone())
+                        if matches_script_mode(&etext, cfg.script_mode)
+                            && allow_partial(&etext)
+                            && seen.insert(etext.clone())
                         {
                             alt_first_words.push(DecodedCandidate {
-                                text: e.text.clone(),
-                                tokens: vec![e.text.clone()],
-                                score: e.log_prob,
+                                text: etext.clone(),
+                                tokens: vec![etext],
+                                score: elp,
                                 lang: TokenLang::Chinese,
                                 consumed_bytes: pos2,
                                 is_prediction: false,
@@ -908,45 +916,52 @@ fn add_chinese_word_edges(
                     );
                 }
             } else if has_abbrev && !has_tail {
-                // Abbreviated initial lookup (`sh'm` or `sm` -> `什么`, `hsbd` -> `胡说八道`).
-                // Penalize 1-char initial abbrevs slightly and reward cohesive 3-4 char lexicon
-                // words/chengyu so exact dictionary idioms beat random 2+2 / 2+1+1 splices.
+                // Abbreviated initial lookup (`sh'm` or `sm` -> `什么`, `hsbd` -> `胡说八道`)
+                // AND mixed jianpin + full-syllable lookup (`x'l'bao` -> `小笼包`, `z'g'ren` -> `中国人`).
                 let single_abbrev_pen = if syls.len() == 1 { -0.95 } else { 0.0 };
+                let has_exact_mix = kinds.iter().any(|k| *k == SyllableKind::Exact);
                 let abbrev_cohesion_bonus = if start == 0 && end == n {
                     match syls.len() {
                         3 => 2.0,
                         4 => 6.4,
                         _ => 0.0,
                     }
+                } else if has_exact_mix && syls.len() >= 3 {
+                    // Reward cohesive 3-4 char words matching mixed jianpin + full syllable
+                    // (e.g. `x'l'bao` inside `xlbaohaochi` -> `小笼包` + `好吃`).
+                    2.6
                 } else {
                     0.0
                 };
                 let abbrev_take = if start == 0 && end == n { 10 } else { 6 };
-                let abbrev_key = syls.join("'");
-                for entry in zh_lex
-                    .lookup_abbrev(&abbrev_key)
-                    .iter()
-                    .filter(|e| allow_edge(&e.text))
-                    .take(abbrev_take)
-                {
-                    push_lattice_edge(
-                        &mut edges[start],
-                        end,
-                        entry.text.clone(),
-                        TokenLang::Chinese,
-                        entry.log_prob
-                            + cost
-                            + single_abbrev_pen
-                            + abbrev_cohesion_bonus
-                            + multi_syl_bonus(syls.len()),
-                        false,
-                        true,
-                    );
-                }
-                if syls.iter().all(|s| s.len() == 1) {
-                    let compact: String = syls.iter().map(|s| s.as_str()).collect();
+
+                if has_exact_mix && syls.len() >= 2 {
+                    let is_exact_mask: Vec<bool> =
+                        kinds.iter().map(|k| *k == SyllableKind::Exact).collect();
+                    let exact_bonus = (is_exact_mask.iter().filter(|&&b| b).count() as f32) * 1.1;
                     for entry in zh_lex
-                        .lookup_first_char_abbrev(&compact)
+                        .lookup_mixed_abbrev(&syls, &is_exact_mask, abbrev_take)
+                        .into_iter()
+                        .filter(|e| allow_edge(&e.text))
+                    {
+                        push_lattice_edge(
+                            &mut edges[start],
+                            end,
+                            entry.text,
+                            TokenLang::Chinese,
+                            entry.log_prob
+                                + cost
+                                + exact_bonus
+                                + abbrev_cohesion_bonus
+                                + multi_syl_bonus(syls.len()),
+                            false,
+                            true,
+                        );
+                    }
+                } else {
+                    let abbrev_key = syls.join("'");
+                    for entry in zh_lex
+                        .lookup_abbrev(&abbrev_key)
                         .iter()
                         .filter(|e| allow_edge(&e.text))
                         .take(abbrev_take)
@@ -965,6 +980,29 @@ fn add_chinese_word_edges(
                             true,
                         );
                     }
+                    if syls.iter().all(|s| s.len() == 1) {
+                        let compact: String = syls.iter().map(|s| s.as_str()).collect();
+                        for entry in zh_lex
+                            .lookup_first_char_abbrev(&compact)
+                            .iter()
+                            .filter(|e| allow_edge(&e.text))
+                            .take(abbrev_take)
+                        {
+                            push_lattice_edge(
+                                &mut edges[start],
+                                end,
+                                entry.text.clone(),
+                                TokenLang::Chinese,
+                                entry.log_prob
+                                    + cost
+                                    + single_abbrev_pen
+                                    + abbrev_cohesion_bonus
+                                    + multi_syl_bonus(syls.len()),
+                                false,
+                                true,
+                            );
+                        }
+                    }
                 }
             }
 
@@ -972,10 +1010,6 @@ fn add_chinese_word_edges(
             let typo_count = kinds.iter().filter(|k| **k == SyllableKind::TypoCorrection).count();
             if !is_single_exact_syllable && syls.len() < 4 && !has_tail && end < n {
                 for next_e in &syl_dag[end] {
-                    // Don't mix full and abbrev wildly unless needed; keep branching tight.
-                    if has_abbrev && next_e.kind == SyllableKind::Exact && syls.len() >= 2 {
-                        continue;
-                    }
                     // At most 1 typo-corrected syllable per multi-syllable word edge to keep DAG fast!
                     if next_e.kind == SyllableKind::TypoCorrection && (typo_count >= 1 || has_abbrev) {
                         continue;

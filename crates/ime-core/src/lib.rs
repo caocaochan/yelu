@@ -1492,6 +1492,24 @@ mod tests {
                 wbzd.iter().take(5).map(|c| (&c.text, c.score)).collect::<Vec<_>>()
             ));
         }
-        assert!(failures.is_empty(), "chengyu jianpin misses:\n{}", failures.join("\n"));
+
+        // Mixed jianpin + full-syllable phrases (`xlbao` -> `小笼包`, `xlbaohaochi` -> `小笼包好吃`)
+        for (mixed_py, expected) in [
+            ("xlbao", "小笼包"),
+            ("xlbaohaochi", "小笼包好吃"),
+            ("zgren", "中国人"),
+            ("tshuguan", "图书馆"),
+            ("jsji", "计算机"),
+            ("mltang", "麻辣烫"),
+        ] {
+            let cands = engine.decode_stateless(mixed_py, &[]);
+            if cands.first().map(|c| c.text.as_str()) != Some(expected) {
+                failures.push(format!(
+                    "mixed `{mixed_py}` (want {expected}): top5={:?}",
+                    cands.iter().take(5).map(|c| (&c.text, c.score)).collect::<Vec<_>>()
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "chengyu/mixed jianpin misses:\n{}", failures.join("\n"));
     }
 }

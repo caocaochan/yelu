@@ -257,12 +257,23 @@ pub fn build_syllable_dag(input: &str) -> Vec<Vec<SyllableEdge>> {
 
             if is_valid_syllable(slice) {
                 found_exact = true;
+                // Penalize splitting a valid syllable via an un-apostrophized bare 1-letter vowel
+                // (`bao` -> `ba` + `o` = `吧哦`, `duo` -> `du` + `o` = `都哦`, `hua` -> `hu` + `a` = `胡啊`).
+                // Explicit apostrophe (`ba'o`) still pays 0.0!
+                let bare_vowel_split = len == 1
+                    && i > 0
+                    && bytes[i - 1] != b'\''
+                    && matches!(slice, "a" | "e" | "o")
+                    && (i.saturating_sub(5)..i).any(|s| {
+                        let span = &input[s..=i];
+                        span.bytes().all(|b| b.is_ascii_lowercase()) && is_valid_syllable(span)
+                    });
                 adj[i].push(SyllableEdge {
                     start: i,
                     end,
                     text: slice.to_string(),
                     kind: SyllableKind::Exact,
-                    cost: 0.0,
+                    cost: if bare_vowel_split { -2.8 } else { 0.0 },
                 });
             } else if i + len == n && is_valid_syllable_prefix(slice) {
                 let cost = if len == 1 { -1.6 } else { -0.8 };
