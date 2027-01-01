@@ -14,7 +14,8 @@ use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE,
+    NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, ChangeWindowMessageFilterEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
@@ -30,6 +31,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::pipe_server::{serialize_settings_json, SharedDaemonState};
 use crate::popup::{PopupFontSize, PopupLayout, PopupModel, PopupTheme};
+use crate::updater::{
+    UpdateKind, UpdateManager, UpdateState, CURRENT_VERSION, WM_TRAY_UPDATE_EVENT,
+};
 
 const WM_TRAY_ICON: u32 = WM_APP + 10;
 
@@ -65,12 +69,16 @@ const CMD_SMART_PUNCT: usize = 2041;
 
 const CMD_OPEN_DATA_DIR: usize = 2050;
 const CMD_CLEAR_MEMORY: usize = 2051;
+const CMD_UPDATE_INSTALL: usize = 2060;
+const CMD_UPDATE_CHECK: usize = 2061;
+const CMD_UPDATE_AUTO_TOGGLE: usize = 2062;
 const CMD_EXIT: usize = 2099;
 
 struct TrayState {
     shared: Arc<Mutex<SharedDaemonState>>,
     popup_model: Arc<Mutex<PopupModel>>,
     notify_ui: Arc<dyn Fn() + Send + Sync>,
+    updater: UpdateManager,
     wm_taskbar_created: u32,
     nid: std::cell::RefCell<Option<NOTIFYICONDATAW>>,
 }
@@ -87,6 +95,7 @@ impl TrayIcon {
         shared: Arc<Mutex<SharedDaemonState>>,
         popup_model: Arc<Mutex<PopupModel>>,
         notify_ui: Arc<dyn Fn() + Send + Sync>,
+        updater: UpdateManager,
     ) -> windows::core::Result<Self> {
         let hinstance = unsafe { GetModuleHandleW(None)? };
         let class_name = w!("YeluTrayWindowClass");
@@ -106,6 +115,7 @@ impl TrayIcon {
             shared,
             popup_model,
             notify_ui,
+            updater: updater.clone(),
             wm_taskbar_created,
             nid: std::cell::RefCell::new(None),
         }));
@@ -170,6 +180,7 @@ impl TrayIcon {
             *(*state_ptr).nid.borrow_mut() = Some(nid);
             let _ = Shell_NotifyIconW(NIM_ADD, &nid);
         }
+        updater.set_tray_hwnd(hwnd);
         Ok(Self {
             hwnd,
             nid,
@@ -195,6 +206,41 @@ impl Drop for TrayIcon {
     }
 }
 
+fn to_wide_z(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn format_mb(bytes: u64) -> String {
+    if bytes == 0 {
+        return String::new();
+    }
+    let mb = (bytes as f64) / (1024.0 * 1024.0);
+    if mb < 10.0 {
+        format!("{mb:.1} MB")
+    } else {
+        format!("{mb:.0} MB")
+    }
+}
+
+unsafe fn show_tray_balloon(state: &TrayState, title: &str, body: &str) {
+    let Some(mut nid) = *state.nid.borrow() else {
+        return;
+    };
+    nid.uFlags = NIF_INFO;
+    nid.dwInfoFlags = NIIF_INFO;
+    nid.szInfoTitle.fill(0);
+    for (dst, ch) in nid.szInfoTitle.iter_mut().take(63).zip(title.encode_utf16()) {
+        *dst = ch;
+    }
+    nid.szInfo.fill(0);
+    for (dst, ch) in nid.szInfo.iter_mut().take(255).zip(body.encode_utf16()) {
+        *dst = ch;
+    }
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
+}
+
 unsafe fn append_checked(menu: HMENU, checked: bool, id: usize, label: PCWSTR) {
     let flag: MENU_ITEM_FLAGS = MF_STRING | if checked { MF_CHECKED } else { MF_UNCHECKED };
     unsafe {
@@ -210,6 +256,7 @@ unsafe fn show_tray_menu(hwnd: HWND, state: &TrayState) {
         smart_spacing,
         smart_punct,
         fuzzy,
+        auto_check_updates,
         layout,
         theme,
         font_size,
@@ -223,18 +270,58 @@ unsafe fn show_tray_menu(hwnd: HWND, state: &TrayState) {
             st.engine.config.decoder.smart_spacing,
             st.engine.config.smart_punctuation,
             st.engine.config.decoder.fuzzy,
+            st.auto_check_updates,
             pm.layout,
             pm.theme,
             pm.font_size,
         )
     };
+    let update_state = state.updater.state();
 
     let Ok(root) = (unsafe { CreatePopupMenu() }) else {
         return;
     };
 
     unsafe {
-        let _ = AppendMenuW(root, MF_STRING | MF_GRAYED, 0, w!("夜录 (Yelu) v0.6.2"));
+        let header_w = to_wide_z(&format!("夜录 (Yelu) v{CURRENT_VERSION}"));
+        let _ = AppendMenuW(root, MF_STRING | MF_GRAYED, 0, PCWSTR(header_w.as_ptr()));
+
+        // Dynamic top update status / 1-click install banner when an update is active!
+        match &update_state {
+            UpdateState::Available(avail) => {
+                let kind_str = if avail.kind == UpdateKind::Patch {
+                    "patch"
+                } else {
+                    "full"
+                };
+                let sz = format_mb(avail.expected_size);
+                let label = if sz.is_empty() {
+                    format!("✦ Install Update v{} ({kind_str})", avail.manifest.version)
+                } else {
+                    format!("✦ Install Update v{} ({sz} {kind_str})", avail.manifest.version)
+                };
+                let lw = to_wide_z(&label);
+                let _ = AppendMenuW(root, MF_STRING, CMD_UPDATE_INSTALL, PCWSTR(lw.as_ptr()));
+            }
+            UpdateState::Downloading {
+                version,
+                percent,
+                is_patch,
+            } => {
+                let tag = if *is_patch { "patch" } else { "full" };
+                let lw = to_wide_z(&format!("Downloading v{version} ({tag} · {percent}%)..."));
+                let _ = AppendMenuW(root, MF_STRING | MF_GRAYED, 0, PCWSTR(lw.as_ptr()));
+            }
+            UpdateState::Installing { version } => {
+                let lw = to_wide_z(&format!("Installing v{version}..."));
+                let _ = AppendMenuW(root, MF_STRING | MF_GRAYED, 0, PCWSTR(lw.as_ptr()));
+            }
+            UpdateState::Checking => {
+                let _ = AppendMenuW(root, MF_STRING | MF_GRAYED, 0, w!("Checking for updates..."));
+            }
+            _ => {}
+        }
+
         let _ = AppendMenuW(root, MF_SEPARATOR, 0, PCWSTR::null());
 
         // 1) Character Set submenu
@@ -377,6 +464,15 @@ unsafe fn show_tray_menu(hwnd: HWND, state: &TrayState) {
         );
 
         let _ = AppendMenuW(root, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(root, MF_STRING, CMD_UPDATE_CHECK, w!("Check for Updates..."));
+        append_checked(
+            root,
+            auto_check_updates,
+            CMD_UPDATE_AUTO_TOGGLE,
+            w!("Auto-Check for Updates"),
+        );
+
+        let _ = AppendMenuW(root, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(root, MF_STRING, CMD_OPEN_DATA_DIR, w!("Open User Data Folder..."));
         let _ = AppendMenuW(root, MF_STRING, CMD_CLEAR_MEMORY, w!("Reset Personal Learning..."));
 
@@ -404,7 +500,12 @@ unsafe fn show_tray_menu(hwnd: HWND, state: &TrayState) {
 fn persist_settings(state: &TrayState) {
     let mut st = state.shared.lock().unwrap();
     let pm = state.popup_model.lock().unwrap();
-    let json = serialize_settings_json(&st.engine, &pm);
+    let json = serialize_settings_json(
+        &st.engine,
+        &pm,
+        st.auto_check_updates,
+        st.last_notified_version.as_deref(),
+    );
     drop(pm);
     if let Some(parent) = st.settings_path.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -556,6 +657,22 @@ fn handle_tray_command(hwnd: HWND, state: &TrayState, cmd: usize) {
                 }
             }
         }
+        CMD_UPDATE_INSTALL => {
+            changed_settings = false;
+            state.updater.download_and_install_async();
+        }
+        CMD_UPDATE_CHECK => {
+            changed_settings = false;
+            state.updater.check_now_async(true);
+        }
+        CMD_UPDATE_AUTO_TOGGLE => {
+            let next = {
+                let mut st = state.shared.lock().unwrap();
+                st.auto_check_updates = !st.auto_check_updates;
+                st.auto_check_updates
+            };
+            state.updater.set_auto_check(next);
+        }
         CMD_EXIT => {
             changed_settings = false;
             unsafe { PostQuitMessage(0) };
@@ -594,6 +711,44 @@ unsafe extern "system" fn tray_wnd_proc(
                 let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const TrayState;
                 if !ptr.is_null() {
                     unsafe { show_tray_menu(hwnd, &*ptr) };
+                }
+            }
+            LRESULT(0)
+        }
+        WM_TRAY_UPDATE_EVENT => {
+            let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const TrayState;
+            if !ptr.is_null() {
+                let state = unsafe { &*ptr };
+                match (wparam.0, state.updater.state()) {
+                    (1, UpdateState::Available(avail)) => {
+                        let kind = if avail.kind == UpdateKind::Patch {
+                            "patch"
+                        } else {
+                            "full"
+                        };
+                        let sz = format_mb(avail.expected_size);
+                        let body = if sz.is_empty() {
+                            format!(
+                                "Version {} ({kind}) is ready. Right-click the tray icon to install.",
+                                avail.manifest.version
+                            )
+                        } else {
+                            format!(
+                                "Version {} ({sz} {kind}) is ready. Right-click the tray icon to install.",
+                                avail.manifest.version
+                            )
+                        };
+                        unsafe { show_tray_balloon(state, "夜录 (Yelu) Update Available", &body) };
+                    }
+                    (2, UpdateState::UpToDate) => {
+                        let body = format!("夜录 (Yelu) v{CURRENT_VERSION} is up to date.");
+                        unsafe { show_tray_balloon(state, "夜录 (Yelu)", &body) };
+                    }
+                    (2, UpdateState::Error(err)) => {
+                        let body = format!("Update error: {err}");
+                        unsafe { show_tray_balloon(state, "夜录 (Yelu) Update", &body) };
+                    }
+                    _ => {}
                 }
             }
             LRESULT(0)

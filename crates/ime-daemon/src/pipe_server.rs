@@ -40,6 +40,8 @@ pub struct SharedDaemonState {
     pub last_memory_mtime: Option<SystemTime>,
     pub last_reload_check: Instant,
     pub commits_since_save: usize,
+    pub auto_check_updates: bool,
+    pub last_notified_version: Option<String>,
 }
 
 impl SharedDaemonState {
@@ -168,8 +170,31 @@ pub fn apply_settings_json(engine: &mut ImeEngine, popup: Option<&mut PopupModel
     }
 }
 
-/// Serialize active engine + popup preferences to `%APPDATA%\Yelu\settings.json`.
-pub fn serialize_settings_json(engine: &ImeEngine, pm: &PopupModel) -> String {
+/// Parse `auto_check_updates` (defaults to `true`) and `last_notified_version` from `settings.json`.
+pub fn parse_updater_settings_json(json: &str) -> (bool, Option<String>) {
+    let auto_check = if json.contains("\"auto_check_updates\":false") {
+        false
+    } else {
+        true
+    };
+    let last_notified = extract_string_field(json, "last_notified_version").filter(|s| !s.is_empty());
+    (auto_check, last_notified)
+}
+
+fn extract_string_field(json: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\":\"");
+    let start = json.find(&needle)? + needle.len();
+    let end = json[start..].find('"')?;
+    Some(json[start..start + end].to_string())
+}
+
+/// Serialize active engine + popup + updater preferences to `%APPDATA%\Yelu\settings.json`.
+pub fn serialize_settings_json(
+    engine: &ImeEngine,
+    pm: &PopupModel,
+    auto_check_updates: bool,
+    last_notified_version: Option<&str>,
+) -> String {
     let sens = match engine.config.prediction.sensitivity {
         PredictionSensitivity::Off => "off",
         PredictionSensitivity::Conservative => "conservative",
@@ -196,6 +221,7 @@ pub fn serialize_settings_json(engine: &ImeEngine, pm: &PopupModel) -> String {
         PopupFontSize::Large => "large",
     };
     let fz = engine.config.decoder.fuzzy;
+    let notified = last_notified_version.unwrap_or("");
     format!(
         "{{\
 \"pred_enabled\":{},\
@@ -212,7 +238,9 @@ pub fn serialize_settings_json(engine: &ImeEngine, pm: &PopupModel) -> String {
 \"fuzzy_in_ing\":{},\
 \"popup_layout\":\"{}\",\
 \"popup_theme\":\"{}\",\
-\"popup_font_size\":\"{}\"\
+\"popup_font_size\":\"{}\",\
+\"auto_check_updates\":{},\
+\"last_notified_version\":\"{}\"\
 }}\n",
         engine.config.prediction.enabled,
         sens,
@@ -229,6 +257,8 @@ pub fn serialize_settings_json(engine: &ImeEngine, pm: &PopupModel) -> String {
         layout,
         theme,
         font_size,
+        auto_check_updates,
+        notified,
     )
 }
 
@@ -565,11 +595,12 @@ mod tests {
         pm.theme = PopupTheme::Light;
         pm.font_size = PopupFontSize::Large;
 
-        let json = serialize_settings_json(&eng, &pm);
+        let json = serialize_settings_json(&eng, &pm, false, Some("0.7.0"));
 
         let mut eng2 = ImeEngine::empty(EngineConfig::default());
         let mut pm2 = PopupModel::default();
         apply_settings_json(&mut eng2, Some(&mut pm2), &json);
+        let (auto_chk, notified) = parse_updater_settings_json(&json);
 
         assert!(!eng2.config.prediction.enabled);
         assert_eq!(eng2.config.prediction.sensitivity, PredictionSensitivity::Aggressive);
@@ -583,5 +614,7 @@ mod tests {
         assert_eq!(pm2.layout, PopupLayout::Vertical);
         assert_eq!(pm2.theme, PopupTheme::Light);
         assert_eq!(pm2.font_size, PopupFontSize::Large);
+        assert!(!auto_chk);
+        assert_eq!(notified.as_deref(), Some("0.7.0"));
     }
 }

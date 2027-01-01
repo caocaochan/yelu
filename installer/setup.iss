@@ -9,7 +9,9 @@
 
 #define MyAppName "Yelu"
 #define MyAppDisplayName "夜录 (Yelu)"
-#define MyAppVersion "0.6.2"
+#ifndef MyAppVersion
+  #define MyAppVersion "0.7.0"
+#endif
 #define MyAppPublisher "Yelu"
 
 [Setup]
@@ -24,7 +26,11 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=admin
 OutputDir=..\dist
+#ifdef BuildPatch
+OutputBaseFilename=Yelu-Patch-{#MyAppVersion}
+#else
 OutputBaseFilename=Yelu-Setup-{#MyAppVersion}
+#endif
 SetupIconFile=..\assets\icon.ico
 UninstallDisplayIcon={app}\ime-daemon.exe
 Compression=lzma2/ultra64
@@ -40,7 +46,9 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "autostart"; Description: "Start 夜录 (Yelu) automatically when Windows starts"; Flags: checkedonce
+#ifndef BuildPatch
 Name: "install_plangothic"; Description: "Install Extended Unicode CJK fallback font (Plangothic) so rare characters like 𰻞 display across all Windows apps"; Flags: checkedonce
+#endif
 
 [Files]
 ; Core binaries & multi-size Windows icon
@@ -52,6 +60,7 @@ Source: "..\assets\icon.ico"; DestDir: "{app}"; Flags: ignoreversion
 ; Optional 32-bit WoW64 TSF DLL (for legacy 32-bit apps) — included when built with i686-pc-windows-msvc
 Source: "..\target\i686-pc-windows-msvc\release\ime_tsf.dll"; DestDir: "{app}"; DestName: "ime_tsf_x86.dll"; Flags: ignoreversion restartreplace uninsrestartdelete skipifsourcedoesntexist
 
+#ifndef BuildPatch
 ; Compiled 155K-entry bilingual dictionary & 19.3M INT8 neural model
 Source: "..\data\ime_full.imedict"; DestDir: "{app}\data"; Flags: ignoreversion
 Source: "..\data\models\ime_8m_int8.imelm"; DestDir: "{app}\data\models"; Flags: ignoreversion skipifsourcedoesntexist
@@ -62,6 +71,7 @@ Source: "..\data\fonts\PlangothicP1-Regular.ttf"; DestDir: "{app}\fonts"; Flags:
 Source: "..\data\fonts\PlangothicP2-Regular.ttf"; DestDir: "{app}\fonts"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "..\data\fonts\PlangothicP1-Regular.ttf"; DestDir: "{autofonts}"; FontInstall: "Plangothic P1"; Tasks: install_plangothic; Flags: onlyifdoesntexist uninsneveruninstall skipifsourcedoesntexist
 Source: "..\data\fonts\PlangothicP2-Regular.ttf"; DestDir: "{autofonts}"; FontInstall: "Plangothic P2"; Tasks: install_plangothic; Flags: onlyifdoesntexist uninsneveruninstall skipifsourcedoesntexist
+#endif
 
 [Registry]
 ; Auto-start daemon on logon

@@ -1,10 +1,19 @@
 #!/usr/bin/env pwsh
 <#
 .SYNOPSIS
-    Builds all 夜录 (Yelu) x64 + x86 WoW64 release binaries with rust-lld.exe and compiles
-    dist/Yelu-Setup-*.exe using Inno Setup 6.
+    Builds all 夜录 (Yelu) x64 + x86 WoW64 release binaries with rust-lld.exe, compiles BOTH
+    the full installer (dist/Yelu-Setup-<ver>.exe) and the tiny binary-only patch updater
+    (dist/Yelu-Patch-<ver>.exe), and generates dist/SHA256SUMS.txt + dist/latest.json.
 #>
 $ErrorActionPreference = 'Stop'
+
+# Read version directly from Cargo.toml (single source of truth!)
+$cargoToml = Get-Content -Raw Cargo.toml
+if ($cargoToml -notmatch 'version\s*=\s*"([^"]+)"') {
+    throw "Could not parse [workspace.package] version from Cargo.toml"
+}
+$ver = $Matches[1]
+Write-Host "Building 夜录 (Yelu) v$ver ..." -ForegroundColor Cyan
 
 $vs = 'C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools'
 $msvc = "$vs\VC\Tools\MSVC\14.51.36231"
@@ -36,7 +45,7 @@ if ((Test-Path "$msvc\lib\x86") -and ((rustup target list --installed) -contains
     Write-Host "Skipping 32-bit WoW64 build (i686 target or x86 MSVC lib not found)." -ForegroundColor Yellow
 }
 
-# 3. Compile Inno Setup installer
+# 3. Locate Inno Setup 6
 $isccCandidates = @(
     'C:\Program Files (x86)\Inno Setup 6\ISCC.exe',
     'C:\Program Files\Inno Setup 6\ISCC.exe',
@@ -47,7 +56,58 @@ if (-not $iscc) {
     throw "Inno Setup 6 (ISCC.exe) not found. Install via: winget install --id JRSoftware.InnoSetup"
 }
 
-Write-Host "Compiling installer with $iscc ..." -ForegroundColor Cyan
-& $iscc installer\setup.iss
+# 4. Compile Full installer + Binary-only Patch installer
+Write-Host "Compiling full installer Yelu-Setup-$ver.exe ..." -ForegroundColor Cyan
+& $iscc "/DMyAppVersion=$ver" installer\setup.iss
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-Write-Host "Installer ready in dist\!" -ForegroundColor Green
+
+Write-Host "Compiling binary-only patch installer Yelu-Patch-$ver.exe ..." -ForegroundColor Cyan
+& $iscc "/DMyAppVersion=$ver" "/DBuildPatch=1" installer\setup.iss
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+# 5. Generate SHA256SUMS.txt and latest.json update manifest
+function Get-Sha256Lower([string]$path) {
+    if (Test-Path $path) {
+        return (Get-FileHash -Algorithm SHA256 -Path $path).Hash.ToLowerInvariant()
+    }
+    return ""
+}
+
+$fullName = "Yelu-Setup-$ver.exe"
+$patchName = "Yelu-Patch-$ver.exe"
+$fullPath = Join-Path "dist" $fullName
+$patchPath = Join-Path "dist" $patchName
+
+$fullHash = Get-Sha256Lower $fullPath
+$patchHash = Get-Sha256Lower $patchPath
+$fullSize = (Get-Item $fullPath).Length
+$patchSize = (Get-Item $patchPath).Length
+
+$dictHash = Get-Sha256Lower "data\ime_full.imedict"
+$modelHash = Get-Sha256Lower "data\models\ime_8m_int8.imelm"
+$fontP1Hash = Get-Sha256Lower "data\fonts\PlangothicP1-Regular.ttf"
+$fontP2Hash = Get-Sha256Lower "data\fonts\PlangothicP2-Regular.ttf"
+
+$sumsContent = "$fullHash  $fullName`n$patchHash  $patchName`n"
+[System.IO.File]::WriteAllText((Resolve-Path "dist").Path + "\SHA256SUMS.txt", $sumsContent, [System.Text.UTF8Encoding]::new($false))
+
+$manifestObj = [ordered]@{
+    version        = $ver
+    full_asset     = $fullName
+    full_sha256    = $fullHash
+    full_size      = $fullSize
+    patch_asset    = $patchName
+    patch_sha256   = $patchHash
+    patch_size     = $patchSize
+    dict_sha256    = $dictHash
+    model_sha256   = $modelHash
+    font_p1_sha256 = $fontP1Hash
+    font_p2_sha256 = $fontP2Hash
+}
+$manifestJson = ($manifestObj | ConvertTo-Json -Depth 2) + "`n"
+[System.IO.File]::WriteAllText((Resolve-Path "dist").Path + "\latest.json", $manifestJson, [System.Text.UTF8Encoding]::new($false))
+
+Write-Host "Release artifacts ready in dist\:" -ForegroundColor Green
+Write-Host "  Full : $fullName ($([Math]::Round($fullSize / 1MB, 2)) MB)"
+Write-Host "  Patch: $patchName ($([Math]::Round($patchSize / 1MB, 2)) MB)"
+Write-Host "  Manifest: dist\latest.json + dist\SHA256SUMS.txt"

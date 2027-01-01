@@ -9,6 +9,7 @@
 mod pipe_server;
 mod popup;
 mod tray;
+mod updater;
 
 use std::collections::HashMap;
 use std::env;
@@ -30,9 +31,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetMessageW, TranslateMessage, MSG,
 };
 
-use crate::pipe_server::{apply_settings_json, spawn_pipe_server, SharedDaemonState};
+use crate::pipe_server::{
+    apply_settings_json, parse_updater_settings_json, serialize_settings_json, spawn_pipe_server,
+    SharedDaemonState,
+};
 use crate::popup::{load_private_fallback_fonts, CandidatePopup, PopupModel};
 use crate::tray::TrayIcon;
+use crate::updater::UpdateManager;
 
 fn main() {
     let args: Vec<String> = env::args().collect();
@@ -90,12 +95,17 @@ fn main() {
     migrate_legacy_data_dir(&data_dir);
 
     let mut init_popup_model = PopupModel::default();
+    let mut auto_check_updates = true;
+    let mut last_notified_version: Option<String> = None;
     let settings_path = data_dir.join("settings.json");
     let last_settings_mtime = std::fs::metadata(&settings_path)
         .ok()
         .and_then(|m| m.modified().ok());
     if let Ok(json) = std::fs::read_to_string(&settings_path) {
         apply_settings_json(&mut engine, Some(&mut init_popup_model), &json);
+        let (ac, nv) = parse_updater_settings_json(&json);
+        auto_check_updates = ac;
+        last_notified_version = nv;
     }
 
     let mem_path = data_dir.join("personal.ime-mem");
@@ -122,6 +132,8 @@ fn main() {
         last_memory_mtime,
         last_reload_check: Instant::now(),
         commits_since_save: 0,
+        auto_check_updates,
+        last_notified_version: last_notified_version.clone(),
     }));
 
     let hwnd_raw = popup.hwnd().0 as usize;
@@ -135,7 +147,44 @@ fn main() {
         );
     });
 
-    let _tray = TrayIcon::create(shared.clone(), popup_model.clone(), notify_ui.clone()).ok();
+    let shared_for_upd = shared.clone();
+    let pm_for_upd = popup_model.clone();
+    let updater = UpdateManager::new(
+        auto_check_updates,
+        last_notified_version,
+        Arc::new(move |ver: &str| {
+            let mut st = shared_for_upd.lock().unwrap();
+            st.last_notified_version = Some(ver.to_string());
+            let pm = pm_for_upd.lock().unwrap();
+            let json = serialize_settings_json(
+                &st.engine,
+                &pm,
+                st.auto_check_updates,
+                st.last_notified_version.as_deref(),
+            );
+            drop(pm);
+            if let Some(parent) = st.settings_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if std::fs::write(&st.settings_path, json).is_ok() {
+                st.last_settings_mtime = std::fs::metadata(&st.settings_path)
+                    .ok()
+                    .and_then(|m| m.modified().ok());
+            }
+        }),
+    );
+
+    let _tray = TrayIcon::create(
+        shared.clone(),
+        popup_model.clone(),
+        notify_ui.clone(),
+        updater.clone(),
+    )
+    .ok();
+
+    if !preview_mode {
+        updater.start_background_loop();
+    }
 
     spawn_pipe_server(shared.clone(), popup_model.clone(), notify_ui);
 
